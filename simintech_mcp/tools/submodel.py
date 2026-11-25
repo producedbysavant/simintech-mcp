@@ -340,6 +340,13 @@ def inspect_submodel(model_ref: str = "", address: str = "",
     Ответ - JSON: `source` (`snapshot`/`library`/`file`), внешние порты,
     объекты страницы с портами, провода (`from`/`to`), границы вложенных
     субмоделей, покрытие и расхождения. XML и скрипты не возвращаются.
+
+    Args:
+        model_ref: ссылка на снимок из `load_model` (режим снимка).
+        address: полный адрес субмодели, как в `find_objects` (режим
+            снимка).
+        path: файл `.xprt`/`.xml`/`.prt` субмодели (режим файла).
+        limit: сколько объектов показать (1..`MAX_ITEMS`).
     """
     limit = max(1, min(int(limit), MAX_ITEMS))
     if not path and not (model_ref and address):

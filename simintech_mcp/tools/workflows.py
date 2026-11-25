@@ -167,6 +167,10 @@ def doctor(connect: bool = True) -> str:
     окружения без побочного запуска процесса (для CLI-сценариев и
     headless-проверок). Строка `com` тогда называется пропущенной, а не
     проваленной.
+
+    Args:
+        connect: False - не подключаться к COM и не поднимать `mmain`;
+            проверка окружения без побочного запуска процесса.
     """
     rows: List[tuple[str, str, str]] = []
 
@@ -330,6 +334,21 @@ def build_model(spec: Optional[ModelSpec] = None,
     отказывает до импорта: иначе остальные блоки остались бы в точке
     импорта или потеряли бы свои координаты. Иначе раскладка идёт
     `layout_place` как раньше.
+
+    Args:
+        spec: ModelSpec - модель блоками и проводами; ровно один источник
+            вместе с `model_text`.
+        model_text: декларативный текст модели; провода импортируются
+            текстом, а не через `connect`.
+        project_hint: имя нового проекта, если проект создаётся.
+        end_time: конечное время расчёта нового проекта.
+        new_project: True - закрыть текущий проект и начать чистую модель;
+            при несохранённых правках вызов отказывает.
+        layout: False - не переставлять блоки; линии всё равно
+            нормализуются.
+        fit_sizes: подгонять габариты блоков до connect и раскладки.
+        check: выполнить проверку оформления после сборки.
+        screenshot: сохранить снимок схемы после сборки.
     """
     if (spec is None) == (not model_text.strip()):
         raise ToolError(
@@ -450,7 +469,17 @@ def build_model(spec: Optional[ModelSpec] = None,
 )
 @runtime.workflow_tool
 def inspect_model(include_params: bool = False, limit: int = 200) -> str:
-    """Показать блоки, линии и, при необходимости, параметры."""
+    """Показать блоки, линии и, при необходимости, параметры.
+
+    Ответ - текст: список блоков с id и классами, сводка линий и, при
+    `include_params=True`, параметры блоков из каталога. Расчёт не
+    запускается; страница не меняется.
+
+    Args:
+        include_params: True - добавить параметры блоков (для первых
+            `MAX_PARAM_BLOCKS`).
+        limit: сколько блоков показать; `0` - все, как у `list_blocks`.
+    """
     listing = list_blocks(limit=limit)
     wire_text = list_wires()
     wire_summary = wire_text.split("Идентификаторы:", 1)[0].strip()
@@ -514,6 +543,16 @@ def simulate(to_time: Optional[float] = None,
     `timing: {"t_start":...,"t_end":...,"elapsed_ms":...}` для всего
     workflow. Вложенный `run` свой хвост не оставляет. При
     `diagnostics_path` перед ней стоит строка `solver: {...}`.
+
+    Args:
+        to_time: расчёт до момента времени (блокирующий запуск); без него
+            запуск неблокирующий.
+        end_time: конечное время расчёта (`endtime`), пишется до запуска.
+        step_count: вместо `to_time` - выполнить указанное число шагов.
+        output_path: файл результата, который прочитать после расчёта.
+        summary: True - свести прочитанный результат к числам.
+        diagnostics_path: журнал диагностики шага внешнего решателя
+            (схема `solver-step-diagnostics/1`) в каталоге результатов.
     """
     parts: List[str] = []
     if end_time is not None:
@@ -588,6 +627,16 @@ def format_model(
     * `screenshot` - снимок схемы.
 
     Правило размеров: `simintech://guides/block-sizing`.
+
+    Args:
+        mode: что сделать: `place` - подгонка и раскладка; `sizes` -
+            подгонка и нормализация; `normalize` - только линии; `fit` -
+            вписать кадр; `screenshot` - снимок схемы.
+        check: выполнить проверку оформления и добавить отчёт.
+        screenshot: сохранить снимок схемы после операции.
+        hires: снимок на максимальном полотне (с `zoom` не сочетается).
+        zoom: масштаб плиток для снимка крупным планом (с `hires` не
+            сочетается).
     """
     if hires and zoom is not None:
         raise ToolError("hires и zoom не сочетаются")
