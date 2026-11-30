@@ -14,15 +14,15 @@ def _sample():
         "d": (700.0, 100.0),
     }
     sizes = {name: (40.0, 20.0) for name in centers}
-    pairs = [
-        ("a", 0, "b", 0),
-        ("b", 0, "c", 0),
-        ("c", 0, "d", 0),
-        ("d", 0, "b", 0),
-        ("a", 0, "d", 0),
-        ("a", 0, "e", 0),
+    links = [
+        ("a", "b"),
+        ("b", "c"),
+        ("c", "d"),
+        ("d", "b"),
+        ("a", "d"),
+        ("a", "e"),
     ]
-    return centers, sizes, pairs
+    return centers, sizes, links
 
 
 def test_layers_group_same_x():
@@ -35,26 +35,27 @@ def test_layers_group_same_x():
 
 
 def test_analyze_classifies_edges():
-    centers, sizes, pairs = _sample()
+    centers, sizes, links = _sample()
     analysis = layout_directed.analyze(
-        centers, sizes, pairs, {}, back_channel=0.0)
+        centers, sizes, links, {}, back_channel=0.0)
     kinds = [(edge.src, edge.dst, edge.kind) for edge in analysis.edges]
     assert ("a", "b", "forward") in kinds
     assert ("a", "d", "long") in kinds
     assert ("d", "b", "back") in kinds
     assert ("a", "e", "within") in kinds
     assert analysis.layers == 4
+    assert analysis.blocks == 5
     assert analysis.back_channel == 8.0
     assert analysis.bounds == (80.0, 90.0, 720.0, 310.0)
 
 
 def test_report_names_long_back_bounds_and_no_recreate():
-    centers, sizes, pairs = _sample()
+    centers, sizes, links = _sample()
     analysis = layout_directed.analyze(
-        centers, sizes, pairs, {}, back_channel=16.0)
+        centers, sizes, links, {}, back_channel=16.0)
     text = layout_directed.format_report(analysis, None, None, None)
     assert "Направленная раскладка" in text
-    assert "3 вперёд, 1 длинных, 1 обратных, 1 внутриколоночных" in text
+    assert "вперёд 3, длинных 1, обратных 1, внутриколоночных 1" in text
     assert "a->d" in text
     assert "Обратный канал: 16 px" in text
     assert "координаты положительные" in text
@@ -63,10 +64,26 @@ def test_report_names_long_back_bounds_and_no_recreate():
     assert chr(0x2014) not in text
 
 
-def test_report_counts_problems():
-    centers, sizes, pairs = _sample()
+def test_report_without_metrics_makes_no_clean_claim():
+    """Без метрик отчёт не обещает чистое предсказание.
+
+    Строка «Предсказание чисто…» без посчитанных метрик была обещанием без
+    проверки: её место только рядом с числами.
+    """
+    centers, sizes, links = _sample()
     analysis = layout_directed.analyze(
-        centers, sizes, pairs, {}, back_channel=0.0)
+        centers, sizes, links, {}, back_channel=0.0)
+
+    text = layout_directed.format_report(analysis, None, None, None)
+
+    assert "Предсказание чисто" not in text
+    assert "проверяйте снимком" in text
+
+
+def test_report_counts_problems():
+    centers, sizes, links = _sample()
+    analysis = layout_directed.analyze(
+        centers, sizes, links, {}, back_channel=0.0)
 
     class _Problems:
         crossings = [1]
@@ -82,3 +99,27 @@ def test_report_counts_problems():
     assert "канал теснее разреза 1" in text
     assert "вне предсказания 3" in text
     assert "6; линий на странице 9" in text
+    assert "Предсказание чисто" in text
+
+
+def test_report_warns_about_duplicate_names():
+    """Одноимённые блоки: отчёт предупреждает, а не выбирает первый молча."""
+    centers, sizes, links = _sample()
+    analysis = layout_directed.analyze(
+        centers, sizes, links, {}, back_channel=0.0)
+
+    text = layout_directed.format_report(analysis, None, None, None,
+                                         duplicates=["a", "b"])
+
+    assert "одноимённые блоки" in text
+    assert "a, b" in text
+
+
+def test_report_on_empty_page_says_nothing_to_place():
+    """Пустая страница: отчёт не рисует нулевые границы как факт."""
+    analysis = layout_directed.analyze({}, {}, [], {}, back_channel=0.0)
+
+    text = layout_directed.format_report(analysis, None, None, None)
+
+    assert "Блоков для раскладки нет" in text
+    assert "Границы блоков" not in text

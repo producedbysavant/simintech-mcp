@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import Dict, List, Literal, Optional
 
 from fastmcp.exceptions import ToolError
@@ -735,9 +736,20 @@ def layout_place(block_ids: str = "", connections: str = "",
     if label_lines:
         routes += "\n" + "\n".join(label_lines)
     if bare_call and not links:
-        routes += ("\nСвязи: ни одной пары не известно (реестр `connect` пуст)"
-                   " — связи не учтены, блоки встали одной колонкой; концы"
-                   " линий открытого проекта через COM не читаются.")
+        if directed:
+            # В directed граф берётся и из реестра, и из выгрузки: если
+            # выгрузка не удалась, виноват не только реестр, и прежняя
+            # формулировка «реестр пуст» была бы неправдой.
+            source = ("выгрузка страницы недоступна, реестр `connect` пуст"
+                      if export_note else
+                      "ни реестр `connect`, ни выгрузка страницы не дали пар")
+            routes += (f"\nСвязи: ни одной пары не известно ({source}): "
+                       f"связи не учтены, блоки встали одной колонкой.")
+        else:
+            routes += ("\nСвязи: ни одной пары не известно (реестр `connect` "
+                       "пуст): связи не учтены, блоки встали одной "
+                       "колонкой; концы линий открытого проекта через COM "
+                       "не читаются.")
     if flushed:
         routes += (f"\nСтопки порт-блоков: сомкнуто вплотную {flushed} — "
                    f"единой колонкой без зазоров")
@@ -756,11 +768,19 @@ def layout_place(block_ids: str = "", connections: str = "",
     # расставленных блоков считает `_overlap_report` (в нём же — почему
     # участие, а подписи пропускаются).
     placed: set[str] = set()
+    placed_names: List[str] = []
     for token in tokens:
         try:
-            placed.add(available[token].get_name())
+            name = available[token].get_name()
         except Exception:                                     # noqa: BLE001
-            placed.add(str(available[token].id))
+            name = str(available[token].id)
+        placed.add(name)
+        placed_names.append(name)
+    #: Одноимённые блоки: отчёт называет связи именами, и при повторе пара
+    #: не говорит, к какому из блоков она относится. Предупреждаем, а не
+    #: выбираем молча первый.
+    duplicate_names = sorted(
+        name for name, count in Counter(placed_names).items() if count > 1)
     # Габариты читаются один раз на весь ответ: наложения и метрики маршрутов
     # пользуются одним и тем же сбором (`_page_rects`) — второй проход по
     # всем блокам страницы был бы лишними COM-вызовами (находка ревью PR #92).
@@ -775,20 +795,21 @@ def layout_place(block_ids: str = "", connections: str = "",
     total_wires: Optional[int] = None
     if wire_pairs:
         if directed:
+            # Числа те же, что у прежней строки метрик, но печатает их
+            # directed-отчёт: иначе строка метрик шла бы дважды подряд.
             result = _routing_problems(
                 rects, wire_pairs, aliases, available, page)
             if result is not None:
                 problems, known_edges, total_wires = result
-                routes += _format_routing_metrics(
-                    problems, known_edges, total_wires)
         else:
             routes += _routing_metrics(
                 rects, wire_pairs, aliases, available, page)
     if directed:
         from .layout_directed import analyze, format_report
 
-        analysis = analyze(centers, sizes, wire_pairs, aliases, back_channel)
-        routes += format_report(analysis, problems, known_edges, total_wires)
+        analysis = analyze(centers, sizes, links, aliases, back_channel)
+        routes += format_report(analysis, problems, known_edges, total_wires,
+                                duplicate_names)
         if export_note:
             routes += f"\n{export_note}."
     return (repeated_note + "\n" +

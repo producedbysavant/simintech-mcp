@@ -51,6 +51,77 @@ async def test_layout_place_directed_chain_and_report(monkeypatch):
     assert blocks["b"].center[0] < blocks["c"].center[0]
 
 
+#: Выгрузка страницы для directed: два прямых провода и ветвь.
+#: Ветвь `wire_2` снимается с `wire_0`, то есть с выхода `a`: в графе
+#: раскладки это ребро `a->d`, а в парах с индексами портов её нет.
+EXPORT_AB_BC = """wire_0: (
+  src = "a:out:0"
+  dst = "b:in:0"
+wire_1: (
+  src = "b:out:0"
+  dst = "c:in:0"
+wire_2: (
+  src = "wire_0:0"
+  dst = "d:in:0"
+"""
+
+
+@pytest.mark.anyio
+async def test_layout_place_directed_merges_registry_and_export(monkeypatch):
+    """Связь реестра и связи выгрузки сводятся в один граф без повторов.
+
+    Пара `a->b` есть и в реестре `connect`, и в выгрузке: в отчёте она
+    обязана считаться один раз, новая пара `b->c` из выгрузки - попасть
+    в граф, а ветвь `a->d` - считаться ребром графа, хотя в парах с
+    индексами портов её нет (у ветви не порт источника). Отчёт, построенный
+    по `wire_pairs`, сказал бы «вперёд 2, длинных 0» и потерял ветвь.
+    """
+    from simintech_mcp.tools import model_text
+
+    blocks = {name: _ConnectingBlock(name, index)
+              for index, name in enumerate("abcd", 1)}
+    _install_wire_project(monkeypatch, blocks)
+    monkeypatch.setattr(model_text, "page_export_text",
+                        lambda: (EXPORT_AB_BC, False, None, None))
+    await mcp.call_tool("connect", {"src": "a", "dst": "b"})
+
+    text = _text(await mcp.call_tool("layout_place", {"mode": "directed"}))
+
+    assert "связей: вперёд 3, длинных 0" in text
+    assert text.count("Метрики маршрутов") == 1
+
+
+@pytest.mark.anyio
+async def test_layout_place_directed_exports_alone_move_blocks(monkeypatch):
+    """Без реестра directed берёт граф из выгрузки и ведёт цепочку."""
+    from simintech_mcp.tools import model_text
+
+    blocks = {name: _ConnectingBlock(name, index)
+              for index, name in enumerate("abc", 1)}
+    _install_wire_project(monkeypatch, blocks)
+    monkeypatch.setattr(model_text, "page_export_text",
+                        lambda: (EXPORT_AB_BC, False, None, None))
+
+    text = _text(await mcp.call_tool("layout_place", {"mode": "directed"}))
+
+    assert "связей: вперёд 2" in text
+    assert blocks["a"].center[0] < blocks["b"].center[0]
+    assert blocks["b"].center[0] < blocks["c"].center[0]
+
+
+@pytest.mark.anyio
+async def test_layout_place_directed_empty_wording_is_honest(monkeypatch):
+    """Выгрузка недоступна и реестр пуст: отчёт не приписывает вину одному реестру."""
+    _install_wire_project(monkeypatch, {
+        "a": _ConnectingBlock("a", 1),
+        "b": _ConnectingBlock("b", 2),
+    })
+
+    text = _text(await mcp.call_tool("layout_place", {"mode": "directed"}))
+
+    assert "выгрузка страницы недоступна, реестр `connect` пуст" in text
+
+
 @pytest.mark.anyio
 async def test_layout_place_directed_rejects_partial_scope():
     """Directed двигает всю страницу и не сочетается с block_ids."""
