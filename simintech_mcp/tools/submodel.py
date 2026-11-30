@@ -36,8 +36,10 @@ from simintech_api.model_ir import (
 from .. import model_store, runtime, session
 from ..app import mcp
 
-#: Предел объектов и проводов в ответе: тот же, что у `query_model`.
-MAX_ITEMS = 200
+#: Предел объектов и проводов в ответе `inspect_submodel`. У `query_model`
+#: свой предел 200 (`MAX_QUERY_ITEMS`); субмодель на сотни объектов
+#: отдаётся целиком до 1000.
+MAX_ITEMS = 1000
 
 #: Каталоги поставки с библиотечными субмоделями (относительно корня).
 _LIBRARY_SUBDIRS = ("include_mvtu", "ParamSet_mvtu")
