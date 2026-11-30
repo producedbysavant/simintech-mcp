@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from fastmcp.exceptions import ToolError
 from simintech_api import Block, Page
@@ -28,7 +28,9 @@ from .layout_geometry import (
     rect_overlaps as _overlaps,
     page_rects as _page_rects,
     rect_of as _rect_of,
+    format_routing_metrics as _format_routing_metrics,
     routing_metrics as _routing_metrics,
+    routing_problems as _routing_problems,
     shift_to_margin as _shift_to_margin,
     snap_centers as _snap_centers,
     wires_word as _wires_word,
@@ -57,7 +59,9 @@ __all__ = [
     "_overlaps",
     "_page_rects",
     "_rect_of",
+    "_format_routing_metrics",
     "_routing_metrics",
+    "_routing_problems",
     "_shift_to_margin",
     "_snap_centers",
     "_wires_word",
@@ -202,7 +206,8 @@ def _place_value_labels_after_layout(page: Page,
 @mcp.tool(title="Расставить блоки и трассировать", annotations={"readOnlyHint": False})
 @runtime.com_threaded(mutates_project=True)
 def layout_place(block_ids: str = "", connections: str = "",
-                 normalize_only: bool = False) -> str:
+                 normalize_only: bool = False,
+                 mode: Literal["layered", "directed"] = "layered") -> str:
     """Расставить блоки по слоям без наложений — **с применением** координат.
 
     Координаты считает `LayeredPlacer`, и они тут же применяются к блокам
@@ -230,6 +235,17 @@ def layout_place(block_ids: str = "", connections: str = "",
     ортогональны), поэтому режим объявлен явно; сочетание с
     `block_ids`/`connections` отвергается, чтобы не было двусмысленности
     «расставить или только нормализовать».
+
+    **Направленный режим (`mode="directed"`).** Двигает всю страницу и
+    строит полный граф: связи сессии плюс прямые пары из выгрузки. Слои
+    считает тот же `LayeredPlacer`; после применения координат режим
+    проверяет X-порядок по фактическим центрам, повторно сдвигает блоки к
+    полю после выравнивания, резервирует нижний канал под обратные связи и
+    называет длинные, обратные и внутриколоночные рёбра. Провода не
+    пересоздаются: `NormalizeWire` заполняет пустые маршруты, но не
+    перестраивает заполненные, поэтому форму маршрутов проверяйте снимком.
+    Режим не сочетается с `normalize_only` и частичными
+    `block_ids`/`connections`.
 
     **Нормализация видна отрисовкой; пустые маршруты она пишет и в данные.**
     У линий с корректным заполненным маршрутом выгрузка (`export_model_text`,
@@ -328,9 +344,28 @@ def layout_place(block_ids: str = "", connections: str = "",
             `block_ids` — расстановка без учёта связей.
         normalize_only: True — нормализовать линии страницы, ничего не
             расставляя; с `block_ids`/`connections` не сочетается.
+        mode: "layered" (по умолчанию) - прежняя раскладка; "directed" -
+            направленная раскладка длинных цепочек: вся страница, полный
+            граф из реестра и выгрузки, X-порядок, нижний канал обратных
+            связей и отчёт. Провода не пересоздаются.
     """
     from simintech_api.layout import LayeredPlacer
     from simintech_api.layout.repeat import collapse_repeat, detect_repeat
+
+    directed = mode == "directed"
+    if mode not in ("layered", "directed"):
+        raise ToolError(
+            f"mode={mode!r} не поддерживается: известны \"layered\" и "
+            f"\"directed\".")
+    if directed and normalize_only:
+        raise ToolError(
+            "mode=\"directed\" не сочетается с normalize_only: направленная "
+            "раскладка двигает блоки, а normalize_only их не трогает.")
+    if directed and (block_ids.strip() or connections.strip()):
+        raise ToolError(
+            "mode=\"directed\" двигает всю страницу: частичные block_ids или "
+            "connections не сочетаются. Для выборочной расстановки оставьте "
+            "mode=\"layered\".")
 
     project = session.ensure_project()
     page = project.get_main_page()
@@ -415,6 +450,7 @@ def layout_place(block_ids: str = "", connections: str = "",
     #: расстановки она же отдаётся подгонке подписей: карта `parentblock`
     #: живёт в том же тексте, и второй контурный прогон ни к чему.
     graph_text = ""
+    export_note = ""
     if bare_call:
         # «Все связи сессии»: концы чужих линий через COM не читаются, поэтому
         # честный максимум — реестр `connect`. Пары, чьи блоки не попали в
@@ -432,7 +468,9 @@ def layout_place(block_ids: str = "", connections: str = "",
                 continue
         links: list[tuple[str, str]] = []
         seen_pairs: set[tuple[str, str]] = set()
-        for _wire, src, _out, dst, _in in session.WIRES:
+        session_keys: set[tuple[str, int, str, int]] = set()
+        for _wire, src, out_index, dst, in_index in session.WIRES:
+            session_keys.add((src, out_index, dst, in_index))
             src_token = by_name.get(src)
             dst_token = by_name.get(dst)
             if src_token is None or dst_token is None:
@@ -441,7 +479,7 @@ def layout_place(block_ids: str = "", connections: str = "",
                 continue
             seen_pairs.add((src_token, dst_token))
             links.append((src_token, dst_token))
-        if not links and not session.WIRES:
+        if directed or (not links and not session.WIRES):
             # Реестр `connect` пуст — проект открыт из файла. Граф берём из
             # выгрузки страницы (автограф графа): COM концов линий не отдаёт,
             # их отдаёт только выгрузка, и она же называет ветви. Без этого
@@ -459,6 +497,9 @@ def layout_place(block_ids: str = "", connections: str = "",
                 # Выгрузка — best-effort: не удалась, значит расстановка
                 # идёт без связей, и ответ об этом скажет, а не упадёт.
                 graph_text = ""
+                if directed:
+                    export_note = ("граф из реестра connect: выгрузка "
+                                   "страницы недоступна")
             # Разбор выгрузки один: из записей проводов выводятся и граф, и
             # пары — два `parse_page_wires` по одному тексту были бы лишней
             # работой на больших страницах (находка ревью PR #91).
@@ -478,6 +519,9 @@ def layout_place(block_ids: str = "", connections: str = "",
             for src_block, out_index, dst_block, in_index in \
                     pairs_from_wires(wires):
                 if src_block not in known or dst_block not in known:
+                    continue
+                if (src_block, out_index, dst_block,
+                        in_index) in session_keys:
                     continue
                 exported_pairs.append(
                     (src_block, out_index, dst_block, in_index))
@@ -520,39 +564,50 @@ def layout_place(block_ids: str = "", connections: str = "",
             classes[token] = available[token].class_name
         except Exception:                                     # noqa: BLE001
             continue
-    cell = detect_repeat(classes, links)
+    placer = LayeredPlacer()
+    back_channel = 0.0
     repeated_note = "repeated_cell: no"
-    if cell is None:
-        positions = LayeredPlacer().place(tokens, links, sizes=sizes)
+    if directed:
+        # Повторяющуюся ячейку в направленном режиме не сворачиваем: она
+        # подменила бы рёбра графа супер-узлами и скрыла длинные/обратные
+        # связи от проверки и отчёта.
+        positions = placer.place(tokens, links, sizes=sizes)
+        back_channel = float(getattr(placer, "back_channel", 0.0))
+        repeated_note = "repeated_cell: no (directed)"
     else:
-        nodes, edges, rows_of = collapse_repeat(cell, tokens, links)
-        node_sizes: dict[object, tuple[float, float]] = {}
-        for node, items in rows_of.items():
-            widths = [sizes[item][0] for item in items if item in sizes]
-            heights = [sizes[item][1] for item in items if item in sizes]
-            node_sizes[node] = (
-                max(widths, default=60.0),
-                sum(heights) + BLOCK_GAP * max(0, len(heights) - 1))
-        grown = LayeredPlacer().place(
-            [node for node in nodes if node in node_sizes] +
-            [node for node in nodes if node not in node_sizes],
-            edges, sizes=node_sizes)
-        # В `positions` остаются только блоки: супер-узлы после разворота не
-        # нужны, а тип ключа держится единым (`str`) — этого требует mypy:
-        # `dict(grown)` давал `dict[object, …]` и падал на сверке с веткой
-        # канальной раскладки (CI-шаг «Типы»).
-        positions = {}
-        for node, items in rows_of.items():
-            x, y = grown[node]
-            step = (max((sizes[item][1] for item in items), default=40.0)
-                    + BLOCK_GAP)
-            base = y - (len(items) - 1) / 2.0 * step
-            base -= base % 8.0        # база стопки — на разметке, шаг кратен ей
-            for index, item in enumerate(items):
-                positions[item] = (x, base + index * step)
-        repeated_note = ("repeated_cell: yes (паттерн: " +
-                         ", ".join(cell.pattern) +
-                         f"; строк {len(cell.rows)})")
+        cell = detect_repeat(classes, links)
+        if cell is None:
+            positions = placer.place(tokens, links, sizes=sizes)
+            back_channel = float(getattr(placer, "back_channel", 0.0))
+        else:
+            nodes, edges, rows_of = collapse_repeat(cell, tokens, links)
+            node_sizes: dict[object, tuple[float, float]] = {}
+            for node, items in rows_of.items():
+                widths = [sizes[item][0] for item in items if item in sizes]
+                heights = [sizes[item][1] for item in items if item in sizes]
+                node_sizes[node] = (
+                    max(widths, default=60.0),
+                    sum(heights) + BLOCK_GAP * max(0, len(heights) - 1))
+            grown = LayeredPlacer().place(
+                [node for node in nodes if node in node_sizes] +
+                [node for node in nodes if node not in node_sizes],
+                edges, sizes=node_sizes)
+            # В `positions` остаются только блоки: супер-узлы после разворота
+            # не нужны, а тип ключа держится единым (`str`): этого требует
+            # mypy, `dict(grown)` давал `dict[object, …]` и падал на сверке с
+            # веткой канальной раскладки (CI-шаг «Типы»).
+            positions = {}
+            for node, items in rows_of.items():
+                x, y = grown[node]
+                step = (max((sizes[item][1] for item in items),
+                            default=40.0) + BLOCK_GAP)
+                base = y - (len(items) - 1) / 2.0 * step
+                base -= base % 8.0  # база стопки на разметке, шаг кратен ей
+                for index, item in enumerate(items):
+                    positions[item] = (x, base + index * step)
+            repeated_note = ("repeated_cell: yes (паттерн: " +
+                             ", ".join(cell.pattern) +
+                             f"; строк {len(cell.rows)})")
 
     centers = {token: positions[token] for token in tokens}
     # Порядок обязателен: **сначала сетка, затем стопки**. Обратный порядок
@@ -642,6 +697,17 @@ def layout_place(block_ids: str = "", connections: str = "",
         available[dst_token].set_center(cx, cy + dy)
         shifted = True
 
+    # Направленный режим: выравнивание могло поднять приёмник выше поля.
+    # Повторный сдвиг к полю сохраняет все относительные выравнивания и
+    # гарантирует положительные координаты (блок за листом не рисуется).
+    if directed:
+        before_margin = dict(centers)
+        _shift_to_margin(centers, sizes)
+        for token in tokens:
+            if centers[token] != before_margin[token]:
+                available[token].set_center(*centers[token])
+                shifted = True
+
     applied = [f"  {token}: ({centers[token][0]:.1f}, {centers[token][1]:.1f})"
                for token in tokens]
 
@@ -704,8 +770,27 @@ def layout_place(block_ids: str = "", connections: str = "",
     # открытого проекта — прямые пары из выгрузки (`wire_pairs`). Так строка
     # метрик появляется и там, где связей сессии нет вовсе (follow-up к PR
     # #92 после мержа выравнивания по выгрузке).
+    problems = None
+    known_edges: Optional[int] = None
+    total_wires: Optional[int] = None
     if wire_pairs:
-        routes += _routing_metrics(rects, wire_pairs, aliases, available, page)
+        if directed:
+            result = _routing_problems(
+                rects, wire_pairs, aliases, available, page)
+            if result is not None:
+                problems, known_edges, total_wires = result
+                routes += _format_routing_metrics(
+                    problems, known_edges, total_wires)
+        else:
+            routes += _routing_metrics(
+                rects, wire_pairs, aliases, available, page)
+    if directed:
+        from .layout_directed import analyze, format_report
+
+        analysis = analyze(centers, sizes, wire_pairs, aliases, back_channel)
+        routes += format_report(analysis, problems, known_edges, total_wires)
+        if export_note:
+            routes += f"\n{export_note}."
     return (repeated_note + "\n" +
             f"Расставлено блоков: {len(applied)}\n" + "\n".join(applied) + routes)
 

@@ -252,6 +252,69 @@ def overlap_report(page: Page, names: set[str]) -> str:
     return overlap_report_impl(rects, no_geometry, names)
 
 
+def routing_problems(
+        rects: "list[tuple[str, tuple[float, float, float, float]]]",
+        pairs: "list[tuple[str, int, str, int]]",
+        aliases: dict[str, str],
+        available: dict[str, Block],
+        page: Page,
+) -> "tuple[object, int, int | None] | None":
+    """Посчитать проблемы маршрутов по известным связям.
+
+    Возвращает `(problems, known, total)` или `None`, если читаемых концов
+    нет. Одна точка для строки метрик `layout_place` и для directed-отчёта;
+    `known` - число связей с прочитанными портами, `total` - линий на
+    странице (если считается).
+    """
+    from .check_model import audit_routing_segments
+
+    wires: "dict[int, tuple[tuple[float, float], tuple[float, float]]]" = {}
+    for index, (src_name, out_index, dst_name, in_index) in enumerate(
+            pairs, start=1):
+        src_token = aliases.get(src_name, src_name)
+        dst_token = aliases.get(dst_name, dst_name)
+        src_block = available.get(src_token)
+        dst_block = available.get(dst_token)
+        if src_block is None or dst_block is None:
+            continue
+        try:
+            wires[index] = (src_block.get_out_port(out_index).get_coords(),
+                            dst_block.get_in_port(in_index).get_coords())
+        except Exception:                                     # noqa: BLE001
+            continue
+    if not wires or not rects:
+        return None
+    try:
+        total = len(page.get_wires())
+    except Exception:                                         # noqa: BLE001
+        total = None
+    return audit_routing_segments(rects, wires), len(wires), total
+
+
+def format_routing_metrics(problems: object, known: int,
+                           total: "int | None") -> str:
+    """Строка метрик для ответа `layout_place` - по готовым проблемам."""
+    # Без «из N»: `wires_word` согласует именительный («1 линия»), а «1 из 1
+    # линии» требует родительного - союз «из» дал бы «1 из 1 линия» (находка
+    # ревью PR #92: «1 из 1 линий» - та же ловушка с другой стороны).
+    scope = (f"{known}; линий на странице {EM_DASH} {total}"
+             if total is not None else f"{known}")
+    return (
+        f"\nМетрики маршрутов (известные связи {EM_DASH} {scope}): "
+        f"пересечений {EM_DASH} {len(getattr(problems, 'crossings', ()))}; "
+        f"общий трек с перекрытием {EM_DASH} "
+        f"{len(getattr(problems, 'coincident', ()))}; "
+        f"в чужом габарите {EM_DASH} "
+        f"{len(getattr(problems, 'block_hits', ()))}; "
+        f"порядок входов нарушен {EM_DASH} "
+        f"{len(getattr(problems, 'port_order', ()))}; "
+        f"канал теснее разреза {EM_DASH} "
+        f"{len(getattr(problems, 'channel_overflow', ()))}; "
+        f"вне канона (обратные/внутриколоночные) {EM_DASH} "
+        f"{len(getattr(problems, 'unchecked', ()))}. Все линии страницы "
+        f"{EM_DASH} `audit_routing`.")
+
+
 def routing_metrics(
         rects: "list[tuple[str, tuple[float, float, float, float]]]",
         pairs: "list[tuple[str, int, str, int]]",
@@ -271,42 +334,11 @@ def routing_metrics(
     концы каждой) даёт `audit_routing`. Пустые порты сюда не входят по той
     же причине: `getportwireid` - функция языка, а не COM.
     """
-    from .check_model import audit_routing_segments
-
-    wires: "dict[int, tuple[tuple[float, float], tuple[float, float]]]" = {}
-    for index, (src_name, out_index, dst_name, in_index) in enumerate(
-            pairs, start=1):
-        src_token = aliases.get(src_name, src_name)
-        dst_token = aliases.get(dst_name, dst_name)
-        src_block = available.get(src_token)
-        dst_block = available.get(dst_token)
-        if src_block is None or dst_block is None:
-            continue
-        try:
-            wires[index] = (src_block.get_out_port(out_index).get_coords(),
-                            dst_block.get_in_port(in_index).get_coords())
-        except Exception:                                     # noqa: BLE001
-            continue
-    if not wires or not rects:
+    result = routing_problems(rects, pairs, aliases, available, page)
+    if result is None:
         return ""
-    try:
-        total = len(page.get_wires())
-    except Exception:                                         # noqa: BLE001
-        total = None
-    problems = audit_routing_segments(rects, wires)
-    # Без «из N»: `wires_word` согласует именительный («1 линия»), а «1 из 1
-    # линии» требует родительного - союз «из» дал бы «1 из 1 линия» (находка
-    # ревью PR #92: «1 из 1 линий» - та же ловушка с другой стороны).
-    scope = (f"{len(wires)}; линий на странице {EM_DASH} {total}"
-             if total is not None else f"{len(wires)}")
-    return (f"\nМетрики маршрутов (известные связи {EM_DASH} {scope}): "
-            f"пересечений {EM_DASH} {len(problems.crossings)}; "
-            f"общий трек с перекрытием {EM_DASH} {len(problems.coincident)}; "
-            f"в чужом габарите {EM_DASH} {len(problems.block_hits)}; "
-            f"порядок входов нарушен {EM_DASH} {len(problems.port_order)}; "
-            f"канал теснее разреза {EM_DASH} {len(problems.channel_overflow)}; "
-            f"вне канона (обратные/внутриколоночные) {EM_DASH} "
-            f"{len(problems.unchecked)}. Все линии страницы {EM_DASH} `audit_routing`.")
+    problems, known, total = result
+    return format_routing_metrics(problems, known, total)
 
 
 def wires_word(count: int) -> str:

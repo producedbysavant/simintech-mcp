@@ -31,6 +31,43 @@ from _support import (
 
 
 @pytest.mark.anyio
+async def test_layout_place_directed_chain_and_report(monkeypatch):
+    """Directed-режим ведёт цепочку слева направо и даёт отчёт."""
+    blocks = {
+        "a": _ConnectingBlock("a", 1),
+        "b": _ConnectingBlock("b", 2),
+        "c": _ConnectingBlock("c", 3),
+    }
+    _install_wire_project(monkeypatch, blocks)
+    await mcp.call_tool("connect", {"src": "a", "dst": "b"})
+    await mcp.call_tool("connect", {"src": "b", "dst": "c"})
+
+    text = _text(await mcp.call_tool("layout_place", {"mode": "directed"}))
+
+    assert "Направленная раскладка" in text
+    assert "Провода не пересоздавались" in text
+    assert "Границы блоков" in text
+    assert blocks["a"].center[0] < blocks["b"].center[0]
+    assert blocks["b"].center[0] < blocks["c"].center[0]
+
+
+@pytest.mark.anyio
+async def test_layout_place_directed_rejects_partial_scope():
+    """Directed двигает всю страницу и не сочетается с block_ids."""
+    text = await _error("layout_place",
+                        {"mode": "directed", "block_ids": "a"})
+    assert "всю страницу" in text
+
+
+@pytest.mark.anyio
+async def test_layout_place_directed_rejects_normalize_only():
+    """Directed не сочетается с normalize_only."""
+    text = await _error("layout_place",
+                        {"mode": "directed", "normalize_only": True})
+    assert "normalize_only" in text
+
+
+@pytest.mark.anyio
 async def test_layout_place_applies_coordinates(monkeypatch):
     """layout_place не только считает координаты, но и применяет их.
 
