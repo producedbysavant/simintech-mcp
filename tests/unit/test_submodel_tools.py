@@ -183,6 +183,31 @@ async def test_inspect_xprt_file_reads_without_com(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_inspect_submodel_returns_427_objects_at_limit_1000(tmp_path):
+    """Субмодель на 427 объектов не усекается при пределе 1000.
+
+    Прежний предел 200 резал такую субмодель до 200 объектов даже при
+    запрошенном limit=1000; тест обязан падать на старом пределе.
+    """
+    blocks = "".join(GAIN_BLOCK.replace("`G`", f"`G{index}`")
+                     for index in range(427))
+    target = tmp_path / "big.xprt"
+    target.write_text("<Header><project><page>\n" + blocks
+                      + "</page></project></Header>", encoding="utf-8")
+
+    result = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel", {"path": str(target), "limit": 1000})))
+
+    assert len(result["objects"]) == 427
+    assert result["truncated"] is False
+    assert result["limit"] == 1000
+
+    clamped = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel", {"path": str(target), "limit": 5000})))
+    assert clamped["limit"] == 1000
+
+
+@pytest.mark.anyio
 async def test_inspect_file_requires_absolute_path(tmp_path):
     with pytest.raises(Exception) as exc:
         await mcp.call_tool("inspect_submodel", {"path": "sub.xprt"})
