@@ -149,7 +149,13 @@ dependencies = [
     # evidence и токенный бюджет паспорта.
     # squash-коммит main b655e1d, тег указывает на него.
     # sha: b655e1d88866a244fdd2482dc5dd6ef77ee350f3
-    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@v0.20.0",
+    # 710930e: коммит main simintech-code после мержа PR #108 (squash):
+    # класс провода (`ModelWire.class_name`) и `custom_params` объекта
+    # (`ModelObject.params`) в Model IR; на них строится выгрузка конечных
+    # автоматов. Тег не выпускался: по решению владельца 2026-12-01 пин
+    # держится на squash-коммите, ревизия зафиксирована ниже.
+    # sha: 710930e8c7dd85d41f60df5cded650646a8a3430
+    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@710930e8c7dd85d41f60df5cded650646a8a3430",
     # MCP SDK v2: FastMCP 4 работает на нём. Прямая нижняя граница важна:
     # на 1.x поля аннотаций camelCase, на 2.x snake_case, и сервер не должен
     # молча ставиться со старым SDK.
