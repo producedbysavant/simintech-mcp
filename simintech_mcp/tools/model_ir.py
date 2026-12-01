@@ -14,10 +14,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, cast
 
 from fastmcp.exceptions import ToolError
+from simintech_api.constants import FSM_BLOCK_RECORDS
 from simintech_api.core.topology import read_topology
 from simintech_api.model_ir import (
+    Container,
     ModelIR,
+    ModelObject,
     ModelQueryError,
+    ModelWire,
     build_manifest,
     build_model_ir,
     influence,
@@ -28,6 +32,7 @@ from simintech_api.model_ir import (
     semantic_coverage,
     topology_to_ir,
 )
+from simintech_api.model_ir.graph import coverage_dict
 from simintech_api.topology import parse_topology
 
 from .. import experiment_ledger, model_store, runtime, session, sandbox
@@ -422,6 +427,245 @@ def _ledger_payload(snapshot: model_store.Snapshot,
     }
 
 
+def _property_value(item: Any) -> str:
+    """Значение свойства без обращения к скриптам и хешам."""
+    if isinstance(item, str):
+        return item
+    value = getattr(item, "value", "") or ""
+    if value:
+        return str(value)
+    return str(getattr(item, "text_value", "") or "")
+
+
+def _object_props(obj: Any, include: bool) -> Dict[str, str]:
+    """Свойства объекта: custom_params, поверх них props.
+
+    Ключевые свойства автоматов (`default_state`, `state_counter` и др.)
+    лежат в `<custom_params>` и приходят полем `params`; `props` важнее при
+    совпадении имён. `getattr` нужен для работы на пине без `params`.
+    Скрипты и их хеши не отдаются.
+    """
+    if not include:
+        return {}
+    params: Dict[str, Any] = getattr(obj, "params", None) or {}
+    merged: Dict[str, Any] = {**params, **obj.props}
+    return {
+        name: _property_value(item) for name, item in merged.items()
+    }
+
+
+def _page_object_item(obj: ModelObject,
+                      limit: int) -> tuple[Dict[str, Any], bool]:
+    """Объект страницы для ответа и признак усечения списка портов."""
+    truncated = len(obj.ports) > limit
+    return {
+        "address": obj.address,
+        "name": obj.name,
+        "class_name": obj.class_name,
+        "kind": obj.kind.value,
+        "ports": [
+            {"index": port.index, "name": port.name,
+             "direction": port.direction.value}
+            for port in obj.ports[:limit]],
+    }, truncated
+
+
+def _state_machines_payload(snapshot: model_store.Snapshot,
+                            args: Dict[str, Any]) -> Dict[str, Any]:
+    """Ответ query_model(state_machines): карты состояний и их страницы.
+
+    Карта это объект класса `FSM_BLOCK_RECORDS["карта"]`; её дочерний
+    контейнер (`Container.parent_object_id`) это страница карты. Состояния
+    лежат на ней. Прочие объекты страницы карты, не являющиеся состояниями
+    (например, «Блок выбора состояний», ячейки памяти), идут в `objects`
+    карты, а прочие объекты страницы состояния (вход, выход, флаг,
+    условие) - в `objects` состояния. Страницы вложенных субмоделей внутри
+    состояния рекурсивно не раскрываются: их содержимое смотрится отдельно
+    через `inspect_submodel` по адресу. Переходами считаются только провода
+    карты, у которых оба конца это состояния; в список состояния входят и
+    входящие, и исходящие провода. Свойства берутся из `params`
+    (custom_params, ключевые свойства автоматов) и `props`: `value`, при
+    пустом `text_value`; `props` важнее при совпадении имён. Класс провода
+    читается через `getattr`: на старом пине его нет и приходит пустая
+    строка. Поле `container` это контейнер-владелец объекта карты, `page`
+    это адрес её страницы состояний. `wires` содержит ровно `address`,
+    `from`, `to`, `kind` и `class_name`. `limit` ограничивает число карт и
+    все вложенные списки: состояния, провода, объекты, порты и переходы.
+    Скрипты, XML и хеши скриптов не отдаются.
+    """
+    model = snapshot.model
+    address = str(args.get("address", "")).strip()
+    include_props = args.get("include_props", True)
+    if not isinstance(include_props, bool):
+        raise ToolError("state_machines: include_props должен быть bool")
+    try:
+        limit = int(args.get("limit", MAX_QUERY_ITEMS))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ToolError(
+            "state_machines: limit должен быть числом") from exc
+    if not 1 <= limit <= MAX_QUERY_ITEMS:
+        raise ToolError(
+            f"state_machines: limit={limit} вне диапазона "
+            f"1..{MAX_QUERY_ITEMS}")
+
+    map_class = FSM_BLOCK_RECORDS["карта"]
+    state_class = FSM_BLOCK_RECORDS["состояние"]
+    objects_by_id: Dict[str, ModelObject] = {
+        item.id: item for item in model.objects}
+    containers_by_id: Dict[str, Container] = {
+        item.id: item for item in model.containers}
+    containers_by_parent: Dict[str, List[Container]] = {}
+    for container in model.containers:
+        if container.parent_object_id:
+            containers_by_parent.setdefault(
+                container.parent_object_id, []).append(container)
+    objects_by_container: Dict[str, List[ModelObject]] = {}
+    for item in model.objects:
+        objects_by_container.setdefault(item.container_id, []).append(item)
+    for object_group in objects_by_container.values():
+        object_group.sort(key=lambda item: (item.order, item.address))
+    wires_by_container: Dict[str, List[ModelWire]] = {}
+    for wire in model.wires:
+        wires_by_container.setdefault(wire.container_id, []).append(wire)
+    for wire_group in wires_by_container.values():
+        wire_group.sort(key=lambda item: (item.order, item.address))
+
+    def endpoint(wire: ModelWire, start: bool) -> ModelObject | None:
+        end = wire.start if start else wire.end
+        return objects_by_id.get(end.object_id) if end.object_id else None
+
+    selected: List[tuple[ModelObject, Optional[Container]]] = []
+    for obj in model.objects:
+        if obj.class_name != map_class:
+            continue
+        pages = containers_by_parent.get(obj.id, [])
+        page = pages[0] if pages else None
+        page_address = page.address if page is not None else ""
+        if address and address not in (obj.address, page_address):
+            continue
+        selected.append((obj, page))
+    selected.sort(key=lambda pair: pair[0].address)
+
+    shown_maps = selected[:limit]
+    items: List[Dict[str, Any]] = []
+    unknown: List[str] = []
+    states_total = 0
+    wires_total = 0
+    truncated = len(selected) > len(shown_maps)
+    for obj, page in shown_maps:
+        if page is None:
+            unknown.append(
+                f"карта {obj.address}: страница состояний не найдена")
+            page_objects: List[ModelObject] = []
+            page_wires: List[ModelWire] = []
+        else:
+            page_objects = objects_by_container.get(page.id, [])
+            page_wires = wires_by_container.get(page.id, [])
+        states_raw = [
+            item for item in page_objects if item.class_name == state_class]
+        states_total += len(states_raw)
+        wires_total += len(page_wires)
+        state_ids = {item.id for item in states_raw}
+
+        all_transitions: List[Dict[str, str]] = []
+        wire_items: List[Dict[str, Any]] = []
+        for wire in page_wires:
+            source = endpoint(wire, True)
+            sink = endpoint(wire, False)
+            wire_items.append({
+                "address": wire.address,
+                "from": source.address if source is not None else "",
+                "to": sink.address if sink is not None else "",
+                "kind": wire.kind.value,
+                "class_name": getattr(wire, "class_name", ""),
+            })
+            if (source is None or sink is None
+                    or source.id not in state_ids
+                    or sink.id not in state_ids):
+                continue
+            all_transitions.append({
+                "from": source.address,
+                "to": sink.address,
+                "wire": wire.address,
+                "class_name": getattr(wire, "class_name", ""),
+            })
+
+        states: List[Dict[str, Any]] = []
+        item_truncated = len(page_wires) > limit
+        for state in states_raw[:limit]:
+            page_container = next(
+                iter(containers_by_parent.get(state.id, ())), None)
+            state_objects: List[ModelObject] = (
+                objects_by_container.get(page_container.id, [])
+                if page_container is not None else [])
+            object_items: List[Dict[str, Any]] = []
+            for child in state_objects[:limit]:
+                child_item, ports_truncated = _page_object_item(child, limit)
+                item_truncated = item_truncated or ports_truncated
+                object_items.append(child_item)
+            if len(state_objects) > limit:
+                item_truncated = True
+            state_transitions = [
+                item for item in all_transitions
+                if state.address in (item["from"], item["to"])]
+            if len(state_transitions) > limit:
+                item_truncated = True
+            states.append({
+                "address": state.address,
+                "name": state.name,
+                "class_name": state.class_name,
+                "props": _object_props(state, include_props),
+                "objects": object_items,
+                "transitions": state_transitions[:limit],
+            })
+        if len(states_raw) > limit:
+            item_truncated = True
+        map_objects = [
+            child for child in page_objects
+            if child.class_name != state_class]
+        map_object_items: List[Dict[str, Any]] = []
+        for child in map_objects[:limit]:
+            child_item, ports_truncated = _page_object_item(child, limit)
+            item_truncated = item_truncated or ports_truncated
+            map_object_items.append(child_item)
+        if len(map_objects) > limit:
+            item_truncated = True
+        owner = containers_by_id.get(obj.container_id)
+        items.append({
+            "address": obj.address,
+            "name": obj.name,
+            "class_name": obj.class_name,
+            "container": owner.address if owner is not None else "",
+            "page": page.address if page is not None else "",
+            "props": _object_props(obj, include_props),
+            "objects": map_object_items,
+            "states": states,
+            "wires": wire_items[:limit],
+            "truncated": item_truncated,
+        })
+        truncated = truncated or item_truncated
+
+    return {
+        "query": "state_machines",
+        "scope": "full_model",
+        "model_hash": model.meta.structure_hash,
+        "items": items,
+        "unknown": unknown,
+        "truncated": truncated,
+        "evidence": {
+            "coverage": coverage_dict(model.coverage),
+            "sources": [kind.value for kind in model.meta.source_set],
+            "items_total": len(selected),
+            "unknown_total": len(unknown),
+            "items_shown": len(items),
+            "states_total": states_total,
+            "wires_total": wires_total,
+            "limit": limit,
+            "include_props": include_props,
+        },
+    }
+
+
 @mcp.tool(
     title="Запрос к модели IR",
     annotations={
@@ -439,16 +683,27 @@ def query_model(model_ref: str, query: str,
     Запросы: `inspect_node`, `find_objects`, `trace_signal`, `ancestors`,
     `descendants`, `find_path`, `find_cycles`, `check_connections`,
     `compare_models`, `validate_invariants`, `list_discrepancies`,
-    `coverage`, `influence`, `experiments`, `semantic_coverage`. Для
-    `compare_models` в arguments нужен `other_ref`; для `influence` -
-    `target` (порт или объект), необязательные `max_depth`, `include`,
-    `max_items`; для `experiments` - необязательные `id` (полная запись) и
-    `max_items` (компактный список, по умолчанию 50). `influence` по
-    умолчанию включает статус `experiment` и применяет записи ledger,
-    привязанные к обоим хешам снимка. Ответ несёт evidence, покрытие,
-    unknown и truncated; `items` и `unknown` ограничены 200 элементами.
-    `check_connections` добавляет контракты и режет объединённый список тем
-    же пределом.
+    `coverage`, `influence`, `experiments`, `semantic_coverage`,
+    `state_machines`. Для `compare_models` в arguments нужен `other_ref`;
+    для `influence` - `target` (порт или объект), необязательные
+    `max_depth`, `include`, `max_items`; для `experiments` - необязательные
+    `id` (полная запись) и `max_items` (компактный список, по умолчанию
+    50). `influence` по умолчанию включает статус `experiment` и применяет
+    записи ledger, привязанные к обоим хешам снимка. `state_machines`
+    возвращает карты конечных автоматов: состояния, объекты уровня карты
+    вне состояний (например, «Блок выбора состояний»), объекты страниц
+    состояний, переходы (входящие и исходящие провода состояния), классы
+    и свойства (включая `custom_params` карты и состояний); необязательные
+    `address` (адрес карты или её контейнера, пусто - все карты),
+    `include_props` (по умолчанию True) и `limit` (1..200, по умолчанию
+    200). Поле `container` это контейнер-владелец карты, `page` - адрес её
+    страницы состояний. `limit` ограничивает и число карт, и вложенные
+    списки: состояния, провода, объекты, порты и переходы; страницы
+    вложенных субмоделей внутри состояния рекурсивно не раскрываются, их
+    содержимое смотрится отдельно через `inspect_submodel` по адресу.
+    Ответ несёт evidence, покрытие, unknown и truncated; `items` и
+    `unknown` ограничены 200 элементами. `check_connections` добавляет
+    контракты и режет объединённый список тем же пределом.
     """
     snapshot = model_store.get(model_ref)
     model_store.require_fresh(snapshot)
@@ -523,6 +778,8 @@ def query_model(model_ref: str, query: str,
             snapshot.model.meta.content_hash)
     elif query == "experiments":
         payload = _ledger_payload(snapshot, args)
+    elif query == "state_machines":
+        payload = _state_machines_payload(snapshot, args)
     elif query == "semantic_coverage":
         coverage = _semantics(snapshot.model)
         if "error" in coverage:
