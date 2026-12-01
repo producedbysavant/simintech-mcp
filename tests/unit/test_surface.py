@@ -250,17 +250,23 @@ async def test_readme_lists_every_tool():
     assert not names - listed, f"README не перечисляет: {names - listed}"
 
 
-def test_readme_install_tag_matches_pin():
-    """README называет тот же тег simintech-api, что и pyproject."""
+def test_readme_install_revision_matches_pin():
+    """README называет ту же ревизию simintech-api, что и pyproject.
+
+    Ревизия это релизный тег `vX.Y.Z` или полный SHA-1: оба вида
+    принимает `check_pins.py`, и README обязан называть именно тот,
+    что стоит в пине.
+    """
     root = Path(__file__).resolve().parents[2]
     readme = (root / "README.md").read_text(encoding="utf-8")
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    revision = r"(?:v\d+\.\d+\.\d+|[0-9a-f]{40})"
 
     pin = re.search(
-        r"simintech-api @ git\+[^@\"]+@(v\d+\.\d+\.\d+)", pyproject)
-    install = re.search(r"`@(v\d+\.\d+\.\d+)`", readme)
+        rf"simintech-api @ git\+[^@\"]+@({revision})", pyproject)
+    install = re.search(rf"`@({revision})`", readme)
 
-    assert pin and install, "не разобрали тег установки"
+    assert pin and install, "не разобрали ревизию установки"
     assert install.group(1) == pin.group(1)
 
 
