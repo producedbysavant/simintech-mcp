@@ -289,6 +289,14 @@ def load_model(path: str = "",
     открытия, в `hints` попадает предупреждение: снимок и его хеши могут
     быть устаревшими. Переоткройте проект (`reload_project` или
     `close_project` + `open_project`) и загрузите модель заново.
+
+    Args:
+        path: файл в каталоге результатов (`.xprt`/`.xml`, `.txt`,
+            `.topology`/`.tsv`); пусто - текущий проект.
+        sources: источники снимка: `xprt`, `model_text`, `topology`;
+            по умолчанию - по расширению `path` или `xprt`.
+        strict: True - расхождение источников уровня ошибки прерывает
+            загрузку, а не попадает в расхождения снимка.
     """
     chosen = ([_source_from_path(path)] if path and sources is None
               else list(sources or ["xprt"]))
@@ -326,6 +334,12 @@ def get_model_manifest(model_ref: str, budget_tokens: int = 3000,
     Содержит заголовок, покрытие, структуру, классы, сигналы, горячие узлы,
     расхождения и `Omitted`. Полные объекты и XML не выводятся. `focus`
     оставляет выбранный раздел плюс заголовок и покрытие.
+
+    Args:
+        model_ref: ссылка на снимок из `load_model`.
+        budget_tokens: бюджет ответа в токенах (2000..5000).
+        focus: оставить выбранный раздел плюс заголовок и покрытие;
+            пусто - все разделы в бюджете.
     """
     snapshot = model_store.get(model_ref)
     model_store.require_fresh(snapshot)
@@ -704,6 +718,17 @@ def query_model(model_ref: str, query: str,
     Ответ несёт evidence, покрытие, unknown и truncated; `items` и
     `unknown` ограничены 200 элементами. `check_connections` добавляет
     контракты и режет объединённый список тем же пределом.
+
+    Args:
+        model_ref: ссылка на снимок из `load_model`.
+        query: вид запроса: `inspect_node`, `find_objects`, `trace_signal`,
+            `ancestors`, `descendants`, `find_path`, `find_cycles`,
+            `check_connections`, `compare_models`, `validate_invariants`,
+            `list_discrepancies`, `coverage`, `influence`, `experiments`,
+            `semantic_coverage`, `state_machines`.
+        arguments: аргументы запроса; для `compare_models` нужен
+            `other_ref`, для `influence` - `target`; остальное названо в
+            описании инструмента.
     """
     snapshot = model_store.get(model_ref)
     model_store.require_fresh(snapshot)
