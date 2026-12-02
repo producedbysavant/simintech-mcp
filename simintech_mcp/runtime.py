@@ -41,6 +41,53 @@ from fastmcp.exceptions import ToolError
 _COM_EXECUTOR = ThreadPoolExecutor(max_workers=1,
                                    thread_name_prefix="simintech-com")
 
+#: Сколько ждать освобождения замка на COM-потоке при выходе сервера.
+SHUTDOWN_TIMEOUT = 3.0
+
+#: Точка выхода процесса: подменяется в тестах, чтобы не убить pytest.
+_exit_process = os._exit
+
+
+def _release_session_on_com_thread() -> None:
+    """Освободить замок COM-сессии из потока-владельца.
+
+    Мьютекс Windows отпускается только владеющим потоком, а владелец:
+    единственный поток `_COM_EXECUTOR`. Клиент здесь забывается; процесс
+    OWNED-сессии не завершается, его снимает job-объект при выходе процесса.
+    """
+    try:
+        from . import session
+        session.clear_client()
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
+def shutdown_server() -> None:
+    """Освободить замок и завершить процесс после закрытия транспорта.
+
+    Без этого непустой пул COM-потока удерживает процесс: переподключение
+    клиента оставляло осиротевший сервер, и его мьютекс запирал следующий
+    (замер 02.12.2026: семь серверов, замок держал старый PID).
+
+    Замок пытается отпустить владеющий поток, но не дольше
+    `SHUTDOWN_TIMEOUT`. Если поток занят зависшим COM-вызовом, отпустить
+    мьютекс из другого потока нельзя; тогда процесс завершается, и мьютекс
+    освобождает система.
+    """
+    future: Optional["Future[Any]"] = None
+    try:
+        future = _COM_EXECUTOR.submit(_release_session_on_com_thread)
+    except RuntimeError:
+        future = None
+    if future is not None:
+        try:
+            future.result(timeout=SHUTDOWN_TIMEOUT)
+        except Exception:                                  # noqa: BLE001
+            pass
+    _COM_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    _exit_process(0)
+
+
 #: Предел ожидания ответа COM-вызова. Без него подвисание COM останавливает
 #: сервер целиком: транспорт перестаёт отвечать, и клиент не получает даже
 #: отказа.
