@@ -169,7 +169,9 @@ def summarize_output_file(path: str, column: int = -1) -> str:
 # ─── Разбор проекта без COM (в том числе на Linux) ────────────────
 
 #: Предел объёма разбираемого .xprt: файл проекта читается целиком.
-MAX_PROJECT_BYTES = 64 * 1024 * 1024
+#: 640 МиБ синхронно пределу парсера simintech-api: выгрузка крупной
+#: модели ЭВС360 дала 142 МБ и упиралась в прежние 64 МиБ.
+MAX_PROJECT_BYTES = 640 * 1024 * 1024
 
 
 def _xprt_block_names(text: str) -> List[str]:
