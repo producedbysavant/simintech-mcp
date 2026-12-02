@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -499,3 +500,103 @@ def test_com_threaded_marks_session_degraded_on_fatal_com():
         assert session.com_degraded() is not None
     finally:
         session.clear_com_degraded()
+
+
+def test_shutdown_server_releases_on_com_thread_and_exits(monkeypatch):
+    """Замок отпускается на COM-потоке, затем процесс завершается."""
+    calls = []
+    released = []
+
+    class FakeExecutor:
+        def submit(self, fn):
+            fn()
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            calls.append(("shutdown", wait, cancel_futures))
+
+    monkeypatch.setattr(runtime, "_COM_EXECUTOR", FakeExecutor())
+    monkeypatch.setattr(runtime, "_exit_process",
+                        lambda code: calls.append(("exit", code)))
+    monkeypatch.setattr(session, "clear_client",
+                        lambda: released.append(True))
+
+    runtime.shutdown_server()
+
+    assert released == [True]
+    assert ("shutdown", False, True) in calls
+    assert ("exit", 0) in calls
+
+
+def test_shutdown_server_exits_when_release_hangs(monkeypatch):
+    """Зависший COM-поток не оставляет процесс жить без замка."""
+
+    class FakeExecutor:
+        def __init__(self):
+            self.shutdown_args = None
+
+        def submit(self, fn):
+            return Future()  # никогда не завершится
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_args = (wait, cancel_futures)
+
+    executor = FakeExecutor()
+    exits = []
+    monkeypatch.setattr(runtime, "_COM_EXECUTOR", executor)
+    monkeypatch.setattr(runtime, "SHUTDOWN_TIMEOUT", 0.01)
+    monkeypatch.setattr(runtime, "_exit_process", exits.append)
+
+    runtime.shutdown_server()
+
+    assert exits == [0]
+    assert executor.shutdown_args == (False, True)
+
+
+def test_release_session_on_com_thread_clears_client(monkeypatch):
+    released = []
+    monkeypatch.setattr(session, "clear_client",
+                        lambda: released.append(True))
+    runtime._release_session_on_com_thread()
+    assert released == [True]
+
+
+def test_main_shuts_down_after_transport(monkeypatch):
+    from simintech_mcp import server as server_module
+
+    calls = []
+
+    class FakeMCP:
+        def run(self, **kwargs):
+            calls.append(("run", kwargs))
+
+    monkeypatch.setattr(server_module.stdio, "isolate_stdout", lambda: None)
+    monkeypatch.setattr(server_module, "mcp", FakeMCP())
+    monkeypatch.setattr(server_module.runtime, "shutdown_server",
+                        lambda: calls.append(("shutdown",)))
+
+    server_module.main()
+
+    assert calls == [("run", {"transport": "stdio"}), ("shutdown",)]
+
+
+def test_main_shuts_down_if_transport_raises(monkeypatch):
+    from simintech_mcp import server as server_module
+
+    calls = []
+
+    class BrokenMCP:
+        def run(self, **kwargs):
+            raise RuntimeError("транспорт упал")
+
+    monkeypatch.setattr(server_module.stdio, "isolate_stdout", lambda: None)
+    monkeypatch.setattr(server_module, "mcp", BrokenMCP())
+    monkeypatch.setattr(server_module.runtime, "shutdown_server",
+                        lambda: calls.append(("shutdown",)))
+
+    with pytest.raises(RuntimeError):
+        server_module.main()
+
+    assert calls == [("shutdown",)]

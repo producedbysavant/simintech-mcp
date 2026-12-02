@@ -105,6 +105,8 @@ def test_main_isolates_stdout_before_run(monkeypatch):
         seen["guard_installed"] = isinstance(sys.stdout, stdio._StdoutGuard)
 
     monkeypatch.setattr(server.mcp, "run", fake_run)
+    # main() после транспорта завершает процесс: в тесте выход подменяется.
+    monkeypatch.setattr(server.runtime, "shutdown_server", lambda: None)
     server.main()
 
     assert seen["guard_installed"] is True

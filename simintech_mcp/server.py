@@ -26,6 +26,7 @@ from . import (  # noqa: F401
     tool_docs,  # pyright: ignore[reportUnusedImport]
     tools,  # pyright: ignore[reportUnusedImport]
 )
+from . import runtime
 from .app import mcp
 
 
@@ -34,9 +35,16 @@ def main() -> None:
 
     Изоляция stdout выполняется ДО запуска транспорта: иначе первый же
     `print()` из библиотеки повредит JSON-RPC.
+
+    После закрытия транспорта сервер освобождает замок COM-сессии на
+    владеющем потоке и завершается: иначе пул COM-потока удерживал бы
+    процесс, а его мьютекс запирал бы следующий сервер.
     """
     stdio.isolate_stdout()
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        runtime.shutdown_server()
 
 
 if __name__ == "__main__":
