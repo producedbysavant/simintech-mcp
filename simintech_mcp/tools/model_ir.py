@@ -40,7 +40,10 @@ from ..contracts import check_model_contracts
 from ..app import mcp
 from .model_text import page_export_text
 
-MAX_MODEL_BYTES = 64 * 1024 * 1024
+#: Предел файла модели для `load_model(path=...)`: реальная выгрузка
+#: крупной модели ЭВС360 весила 142 МБ. Синхронен пределу парсера
+#: simintech-api (640 МиБ); файл сверх предела отвергается с его именем.
+MAX_MODEL_BYTES = 640 * 1024 * 1024
 #: Предел элементов в ответе query_model. Синхронен `_MAX_ITEMS` библиотеки
 #: v0.18.1: контракты добавляются после графа, и объединённый список тоже
 #: обязан остаться в контекстном бюджете.

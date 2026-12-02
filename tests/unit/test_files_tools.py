@@ -458,3 +458,12 @@ async def test_summarize_counts_ragged_and_non_numeric_rows(monkeypatch,
     assert "точек 2" in text
     assert "нечисловых 1" in text
     assert "с другим числом колонок 1" in text
+
+
+def test_project_limit_allows_large_models():
+    """Предел разбора .xprt вмещает крупную реальную выгрузку.
+
+    Замер 02.12.2026: выгрузка модели ЭВС360 весила 142 310 574 байт.
+    """
+    assert files_tools.MAX_PROJECT_BYTES == 640 * 1024 * 1024
+    assert 142_310_574 < files_tools.MAX_PROJECT_BYTES

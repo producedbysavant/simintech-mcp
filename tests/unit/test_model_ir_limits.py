@@ -226,3 +226,14 @@ async def test_manifest_budget_outside_range_is_error(sandbox):
         "get_model_manifest",
         {"model_ref": loaded["model_ref"], "budget_tokens": 1000})
     assert "допустимо 2000..5000" in text
+
+
+def test_model_file_limit_allows_large_models():
+    """Предел файла модели вмещает крупную реальную выгрузку.
+
+    Замер 02.12.2026: выгрузка модели ЭВС360 весила 142 310 574 байт.
+    """
+    from simintech_mcp.tools import model_ir as tools
+
+    assert tools.MAX_MODEL_BYTES == 640 * 1024 * 1024
+    assert 142_310_574 < tools.MAX_MODEL_BYTES
