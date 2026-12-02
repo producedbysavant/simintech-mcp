@@ -155,7 +155,12 @@ dependencies = [
     # автоматов. Тег не выпускался: по решению владельца 2026-12-01 пин
     # держится на squash-коммите, ревизия зафиксирована ниже.
     # sha: 710930e8c7dd85d41f60df5cded650646a8a3430
-    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@710930e8c7dd85d41f60df5cded650646a8a3430",
+    # 70ad475: владение COM-сессией по времени создания процесса и пределы
+    # разбора 640 МиБ / 1 000 000 объектов / 2 000 000 проводов;
+    # squash-коммит main после PR #110. Тег не выпускался, ревизия
+    # зафиксирована ниже.
+    # sha: 70ad4759fb899eace44aeec9f0099ca3a9ff2bef
+    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@70ad4759fb899eace44aeec9f0099ca3a9ff2bef",
     # MCP SDK v2: FastMCP 4 работает на нём. Прямая нижняя граница важна:
     # на 1.x поля аннотаций camelCase, на 2.x snake_case, и сервер не должен
     # молча ставиться со старым SDK.
