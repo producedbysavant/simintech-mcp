@@ -265,6 +265,40 @@ def run_contour(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
     return run.outcome, run.restored_script
 
 
+def run_metadata(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
+    """Выполнить тело в `initialization` без ожидания роста времени.
+
+    Режим для правок **метаданных** (переименование блока, запись свойства):
+    `ProjectStart` исполняет `initialization` и сразу останавливает проект,
+    `ProjectRun` и опрос `GetProjectTime` не вызываются. Успех доказывают
+    маркеры тела, а не рост времени.
+
+    Цена названа прямо: **модельное время сбрасывается**. Проект обязан быть
+    остановлен (это проверяют `_prepare` моста и `require_stopped` у
+    вызывающего). Отказ моста означает неопределённое состояние проекта и
+    выходит `ToolError`, как у `run_contour`.
+    """
+    path = result_path()
+    try:
+        run = bridge().run_page_script_init(body, path)
+    except ScriptBridgeError as exc:
+        discard_result(path)
+        locked = (not isinstance(exc, ScriptBridgeUnsafeStateError)
+                  and isinstance(exc.__cause__, PermissionError))
+        hint = (
+            " Файл результата уникален на вызов: повторите вызов. Перед "
+            "повтором проверьте, не создалась ли правка частично."
+            if locked else "")
+        raise ToolError(
+            f"{failed}: {exc}.{hint} Режим метаданных исполняет "
+            "`initialization` через `ProjectStart` и сразу останавливает "
+            "проект; роста модельного времени он не ждёт, но модельное время "
+            "сбрасывает."
+        ) from exc
+    discard_result(path)
+    return run.outcome, run.restored_script
+
+
 def describe_outcome(outcome: ContourOutcome, *, what: str) -> str:
     """Строка состояния для исхода, при котором работа **состоялась**.
 
