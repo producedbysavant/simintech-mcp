@@ -107,9 +107,9 @@ pip install -e ".[test]"
 
 Зависимость `simintech-api` берётся из
 [`simintech-code`](https://github.com/producedbysavant/simintech-code) по
-ревизии: сейчас это squash-коммит `main` после PR #110
-(`@70ad4759fb899eace44aeec9f0099ca3a9ff2bef`, владение COM-сессией по
-времени создания процесса и пределы разбора для больших моделей).
+ревизии: сейчас это squash-коммит `main` после PR #113
+(`@f191c48c06a2d96a7843b92854a9baf345cda93a`, режим метаданных
+`ScriptBridge` без ожидания роста времени).
 
 Для выпусков политика владельца предпочитает **релизный тег** (`@vX.Y.Z`):
 
