@@ -41,6 +41,10 @@ from .page_script import (activate_or_refuse, refuse_contour_failure,
 #: `SetPortCount`, и сотня портов занимает поток надолго.
 MAX_C_BLOCK_PORTS = 64
 
+#: Предел переменных слоя в одном `c_block_embed`: каждая переменная - один
+#: прогон моста, и словарь на сотни имён занял бы COM-поток надолго.
+MAX_C_BLOCK_PROPERTIES = 64
+
 #: `mmain.exe` падает на завершении с 0xC0000005 даже после успешной
 #: команды. Ориентир - артефакты, а не код возврата.
 MMAIN_TEARDOWN_CRASH = 3221225477
@@ -67,18 +71,19 @@ def _value(value: float) -> str:
     return format(float(value), ".17g")
 
 
-def _outdims_literal(text: str) -> str:
-    """`outdims` в стиле SimInTech: массив `[1, 1]`, а не строка `1 1`.
-
-    Живой замер 08.12.2026: `set_property("outdims", "1 1")` читается обратно
-    как `1`, и загрузчик отдаёт нули. Массив из двух элементов работает;
-    число элементов обязано совпадать с числом выходных переменных DLL.
-    """
+def _outdims_parts(text: str) -> List[str]:
+    """Разобрать размерности из строки или массива SimInTech."""
     value = text.strip()
     if not value:
-        return ""
-    if value.startswith("[") and value.endswith("]"):
-        return value
+        return []
+    if value.startswith("["):
+        if not value.endswith("]"):
+            raise ToolError(f"outdims={text!r}: нет закрывающей скобки.")
+        value = value[1:-1].strip()
+        if "[" in value or "]" in value:
+            raise ToolError(f"outdims={text!r}: вложенные массивы не нужны.")
+    elif "[" in value or "]" in value:
+        raise ToolError(f"outdims={text!r}: скобки непарные.")
     parts = [part for part in re.split(r"[\s,]+", value) if part]
     if not parts:
         raise ToolError(f"outdims={text!r}: не разобрать размерности.")
@@ -86,6 +91,19 @@ def _outdims_literal(text: str) -> str:
         if not part.isdigit() or int(part) < 1:
             raise ToolError(
                 f"outdims={text!r}: размерность {part!r} не целое > 0.")
+    return parts
+
+
+def _outdims_literal(text: str) -> str:
+    """`outdims` в стиле SimInTech: массив `[1, 1]`, а не строка `1 1`.
+
+    Живой замер 08.12.2026: `set_property("outdims", "1 1")` читается обратно
+    как `1`, и загрузчик отдаёт нули. Массив из двух элементов работает;
+    число элементов обязано совпадать с числом выходных переменных DLL.
+    """
+    parts = _outdims_parts(text)
+    if not parts:
+        return ""
     return "[" + ", ".join(parts) + "]"
 
 
@@ -141,10 +159,32 @@ def _dll_path(root: str, name: str) -> str:
             f"name={name!r}: допустимо только имя файла без пути и "
             "разделителей. DLL всегда пишется в workspace.")
     dll = os.path.join(root, name + ".dll")
-    if os.path.dirname(os.path.realpath(dll)) != root:
+    parent = os.path.dirname(os.path.realpath(dll))
+    if os.path.normcase(parent) != os.path.normcase(root):
         raise ToolError(
             f"name={name!r} выводит DLL за пределы workspace: {root!r}.")
     return dll
+
+
+def _dll_reference(dll: str) -> str:
+    """Проверить ссылку на DLL до записи в загрузчик.
+
+    Загрузчик исполнит DLL в процессе mmain. Поэтому ссылка не должна быть
+    UNC-путем, не должна содержать `..` и должна указывать на `.dll`.
+    Абсолютный путь разрешён: его выбирает вызывающий, а запуск все равно
+    требует `allow_unsafe=True`.
+    """
+    value = dll.strip()
+    if not value or "\x00" in value:
+        raise ToolError("dll: пустая ссылка или NUL в пути.")
+    if not value.lower().endswith(".dll"):
+        raise ToolError(f"dll={dll!r}: ожидается файл с расширением .dll.")
+    if value.startswith(("\\\\", "//")):
+        raise ToolError(f"dll={dll!r}: UNC и сетевые пути не принимаются.")
+    parts = [part for part in re.split(r"[\\/]", value) if part]
+    if any(part == ".." for part in parts):
+        raise ToolError(f"dll={dll!r}: переход через `..` запрещён.")
+    return value
 
 
 def _between(lines: List[str], begin: str, end: str) -> Optional[str]:
@@ -244,8 +284,9 @@ def add_block_property(
         value=value, dt_type=dt_type, kind=kind, index=index,
         what=f"блок '{target.get_name()}'")
     return (f"Блок '{target.get_name()}' (id={target.id}): {kind} '{name}' "
-            f"добавлен, прочитано {read!r}. Проверьте сохранение проекта: "
-            "свойство может не пережить save/reopen.")
+            f"добавлен, прочитано {read!r}. Это переменная языкового слоя, "
+            "а не параметр блока: `get_block_params` её не покажет, а "
+            "`save`/`reopen` потеряет.")
 
 
 @mcp.tool(title="Порты DLL-блока", annotations={"readOnlyHint": False})
@@ -300,6 +341,7 @@ def c_block_embed(
     x: float = 0.0,
     y: float = 0.0,
     properties: Optional[Dict[str, float]] = None,
+    allow_unsafe: bool = False,
 ) -> str:
     """Поставить блок «Внешняя DLL», заполнить свойства и создать порты.
 
@@ -309,20 +351,52 @@ def c_block_embed(
     выходов. Каждый вход после вставки обязан быть соединён, иначе расчёт
     останется в состоянии 0 без сообщения.
 
+    **DLL исполняется в процессе mmain.** Без `allow_unsafe=True` инструмент
+    отказывает.
+
     Args:
-        dll: имя или путь загружаемой DLL.
+        dll: имя или путь загружаемой DLL с расширением `.dll`; UNC-пути и
+            переходы через `..` отвергаются.
         component: имя компонента (`componentnames`).
         nport: число входных портов (свойство `nport`), 0..64.
         outdims: размерности выходов, например `[1, 1]`; число элементов
-            должно совпадать с числом выходных переменных DLL.
-        out_ports: число выходных портов, 0..64.
+            должно совпадать с числом выходных переменных DLL. Если массив
+            задан, а `out_ports=0`, число выходов берётся из массива.
+        out_ports: число выходных портов, 0..64. Если массив не задан,
+            создаются скалярные выходы `[1, ...]`.
         x: X-координата блока.
         y: Y-координата блока.
         properties: переменные языкового слоя через `addproperty`, например
-            `{"w": 2}`. Это **не** параметры блока: `get_block_params` их не
-            покажет, после `save`/`reopen` они теряются. Для параметра
-            C-блока объявляйте `property:*` в `ext_vars_names` DLL.
+            `{"w": 2}`, не более 64 имён. Это **не** параметры блока:
+            `get_block_params` их не покажет, после `save`/`reopen` они
+            теряются. Для параметра C-блока объявляйте `property:*` в
+            `ext_vars_names` DLL.
+        allow_unsafe: явное разрешение на подключение DLL, которая
+            исполнится в mmain.
     """
+    if not allow_unsafe:
+        raise ToolError(
+            "c_block_embed подключает DLL, которая исполнится в mmain. "
+            "Повторите с allow_unsafe=True, если это осознанное действие.")
+    dll = _dll_reference(dll)
+    if properties is not None and len(properties) > MAX_C_BLOCK_PROPERTIES:
+        raise ToolError(
+            f"properties: {len(properties)} имён больше предела "
+            f"{MAX_C_BLOCK_PROPERTIES} за вызов.")
+    dims = _outdims_parts(outdims)
+    if dims:
+        if out_ports and len(dims) != out_ports:
+            raise ToolError(
+                f"outdims={outdims!r}: {len(dims)} размерностей, а "
+                f"out_ports={out_ports}. Число выходов должно совпадать.")
+        if not out_ports:
+            out_ports = len(dims)
+        outdims_value = _outdims_literal(outdims)
+    elif out_ports:
+        dims = ["1"] * out_ports
+        outdims_value = "[" + ", ".join(dims) + "]"
+    else:
+        outdims_value = ""
     _port_limits(nport, out_ports, "c_block_embed")
     project = session.ensure_project()
     page = project.get_main_page()
@@ -332,8 +406,8 @@ def c_block_embed(
         block.set_property("dllnames", dll)
         block.set_property("componentnames", component)
         block.set_property("nport", nport)
-        if outdims:
-            block.set_property("outdims", _outdims_literal(outdims))
+        if outdims_value:
+            block.set_property("outdims", outdims_value)
         block.set_property("nthread", 1)
         block.init()
         ports = _set_ports_once(block, inputs=nport, outputs=out_ports,
@@ -393,9 +467,9 @@ def c_block_build(
                 "MinGW_DLL (example.c, example.def, prog.h).")
     if arch not in ("x64", "x86"):
         raise ToolError("arch: допустимо 'x64' или 'x86'.")
-    gcc = os.environ.get("SIMINTECH_GCC") or (
+    gcc = os.path.abspath(os.environ.get("SIMINTECH_GCC") or (
         r"C:\SimInTech64\mingw64\bin\gcc.exe" if arch == "x64"
-        else r"C:\SimInTech64\mingw\bin\gcc.exe")
+        else r"C:\SimInTech64\mingw\bin\gcc.exe"))
     if not os.path.isfile(gcc):
         raise ToolError(f"компилятор не найден: {gcc!r}; задайте SIMINTECH_GCC.")
     dll = _dll_path(root, name)
@@ -408,12 +482,12 @@ def c_block_build(
     env["PATH"] = os.path.dirname(gcc) + os.pathsep + env.get("PATH", "")
     try:
         proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True,
-                              text=True, timeout=180)
+                              timeout=180)
     except OSError as exc:
         raise ToolError(f"компилятор не запущен: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ToolError("сборка не завершилась за 180 с.") from exc
-    output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    output = (_console(proc.stdout) + _console(proc.stderr)).strip()
     if proc.returncode != 0:
         tail = output[-2000:] if output else "без сообщений"
         raise ToolError(f"gcc вернул {proc.returncode}. Хвост вывода:\n{tail}")
@@ -442,7 +516,8 @@ def _console(blob: object) -> str:
 def _mmain_run(command: List[str], cwd: str,
                timeout: int) -> subprocess.CompletedProcess[bytes]:
     env = dict(os.environ)
-    env["PATH"] = os.path.dirname(command[0]) + os.pathsep + env.get("PATH", "")
+    env["PATH"] = os.path.dirname(os.path.abspath(command[0])) + os.pathsep \
+        + env.get("PATH", "")
     try:
         return subprocess.run(command, cwd=cwd, env=env, capture_output=True,
                               timeout=timeout)
@@ -472,6 +547,37 @@ def _newest_dll(root: str, since: float) -> Optional[str]:
             if newest is None or mtime > newest[0]:
                 newest = (mtime, path)
     return newest[1] if newest is not None else None
+
+
+def _generated_dll(root: str, since: float) -> Optional[str]:
+    """DLL по свежему `default.list`, иначе самая свежая DLL.
+
+    `default.list` пишет генератор. Он называет модуль, поэтому проверка не
+    принимает чужую DLL, случайно обновлённую в том же каталоге.
+    """
+    for base, _dirs, files in os.walk(root):
+        if "default.list" not in files:
+            continue
+        listing = os.path.join(base, "default.list")
+        try:
+            if os.path.getmtime(listing) + 1.0 < since:
+                continue
+            with open(listing, encoding="utf-8", errors="replace") as handle:
+                names = [line.strip() for line in handle if line.strip()]
+        except OSError:
+            continue
+        for name in names:
+            if (os.path.basename(name) != name
+                    or any(ch in name for ch in ("/", "\\", ":"))):
+                continue
+            candidate = os.path.join(base, name + ".dll")
+            try:
+                if (os.path.isfile(candidate)
+                        and os.path.getmtime(candidate) + 1.0 >= since):
+                    return candidate
+            except OSError:
+                continue
+    return _newest_dll(root, since)
 
 
 @mcp.tool(title="Сгенерировать DLL проекта",
@@ -536,7 +642,7 @@ def c_block_generate(
     codes.append(int(gen.returncode))
     tails.append("gencode: " + (_console(gen.stdout) +
                                 _console(gen.stderr)).strip())
-    dll = _newest_dll(cwd, started)
+    dll = _generated_dll(cwd, started)
     shown = ", ".join(str(code) for code in codes)
     tail_text = " | ".join(part for part in tails if part)
     if dll is None:

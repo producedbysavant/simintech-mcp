@@ -214,7 +214,7 @@ async def test_c_block_embed_creates_block_ports_and_properties(monkeypatch):
         "c_block_embed",
         {"dll": "example.dll", "component": "a1", "nport": 2,
          "outdims": "1 1", "out_ports": 2, "x": 10, "y": 20,
-         "properties": {"w": 2}}))
+         "properties": {"w": 2}, "allow_unsafe": True}))
 
     assert page.create_calls == [("Внешняя DLL", 10.0, 20.0)]
     block = page._created[0]
@@ -243,6 +243,94 @@ def test_outdims_rejects_non_positive_dimension():
     with pytest.raises(ToolError) as exc:
         c_blocks._outdims_literal("1, 0")
     assert "не целое > 0" in str(exc.value)
+
+
+@pytest.mark.parametrize("bad", ["[1, 0]", "[1, 1", "1, [2]"])
+def test_outdims_rejects_malformed_array(bad):
+    with pytest.raises(ToolError):
+        c_blocks._outdims_literal(bad)
+
+
+@pytest.mark.anyio
+async def test_c_block_embed_refuses_without_allow_unsafe(tmp_path):
+    text = await _error(
+        "c_block_embed", {"dll": str(tmp_path / "example.dll")})
+
+    assert "allow_unsafe=True" in text
+
+
+@pytest.mark.parametrize("bad", [
+    "example.exe",
+    (chr(92) * 2) + "server" + chr(92) + "share" + chr(92) + "example.dll",
+    r"..\outside.dll",
+    "nested/../outside.dll",
+])
+def test_dll_reference_rejects_unsafe_paths(bad):
+    with pytest.raises(ToolError):
+        c_blocks._dll_reference(bad)
+
+
+@pytest.mark.anyio
+async def test_c_block_embed_caps_properties(monkeypatch):
+    page = _Page({})
+    _install(monkeypatch, page)
+    properties = {f"p{i}": 1 for i in range(65)}
+
+    text = await _error(
+        "c_block_embed",
+        {"dll": "example.dll", "properties": properties,
+         "allow_unsafe": True})
+
+    assert "больше предела 64" in text
+    assert page._created == []
+
+
+@pytest.mark.anyio
+async def test_c_block_embed_rejects_outdims_count_mismatch(monkeypatch):
+    page = _Page({})
+    _install(monkeypatch, page)
+
+    text = await _error(
+        "c_block_embed",
+        {"dll": "example.dll", "outdims": "[1, 1]", "out_ports": 3,
+         "allow_unsafe": True})
+
+    assert "Число выходов должно совпадать" in text
+
+
+@pytest.mark.anyio
+async def test_c_block_embed_infers_outputs_from_outdims(monkeypatch):
+    page = _Page({})
+    _install(monkeypatch, page)
+    seen = {}
+
+    def fake_ports(target, *, inputs: int, outputs: int, what: str) -> str:
+        seen["ports"] = (inputs, outputs)
+        return f"{inputs} входов, {outputs} выходов"
+
+    monkeypatch.setattr(c_blocks, "_set_ports_once", fake_ports)
+
+    await mcp.call_tool("c_block_embed",
+                        {"dll": "example.dll", "outdims": "[1, 2]",
+                         "allow_unsafe": True})
+
+    assert seen["ports"] == (0, 2)
+    assert page._created[0].props["outdims"] == "[1, 2]"
+
+
+@pytest.mark.anyio
+async def test_c_block_embed_creates_scalar_outdims(monkeypatch):
+    page = _Page({})
+    _install(monkeypatch, page)
+    monkeypatch.setattr(c_blocks, "_set_ports_once",
+                        lambda target, *, inputs, outputs, what:
+                        f"{inputs} входов, {outputs} выходов")
+
+    await mcp.call_tool("c_block_embed",
+                        {"dll": "example.dll", "out_ports": 2,
+                         "allow_unsafe": True})
+
+    assert page._created[0].props["outdims"] == "[1, 1]"
 
 
 def test_set_ports_once_creates_inputs_then_outputs(monkeypatch):
@@ -298,7 +386,8 @@ async def test_c_block_embed_reports_configuration_failure(monkeypatch):
     _install(monkeypatch, page)
     page.create_block = _failing_create(page)
 
-    text = await _error("c_block_embed", {"dll": "example.dll"})
+    text = await _error("c_block_embed",
+                        {"dll": "example.dll", "allow_unsafe": True})
 
     assert "настроить его не удалось" in text
     assert "Внешняя DLL" in text
@@ -390,6 +479,28 @@ async def test_c_block_build_runs_gcc_and_checks_dll(monkeypatch, tmp_path):
 
 
 @pytest.mark.anyio
+async def test_c_block_build_decodes_windows_console_bytes(monkeypatch,
+                                                           tmp_path):
+    """gcc на Windows отдаёт cp1251: вывод не должен ронять инструмент."""
+    root, gcc = _make_workspace(tmp_path)
+    monkeypatch.setenv("SIMINTECH_GCC", str(gcc))
+
+    def fake_run(cmd, **kwargs):
+        dll = cmd[cmd.index("-o") + 1]
+        Path(dll).write_bytes(b"fake dll")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="собрано".encode("cp1251"), stderr=b"")
+
+    monkeypatch.setattr(c_blocks.subprocess, "run", fake_run)
+
+    text = _text(await mcp.call_tool(
+        "c_block_build",
+        {"workspace": str(root), "name": "example", "allow_unsafe": True}))
+
+    assert "Собрано" in text and "собрано" in text
+
+
+@pytest.mark.anyio
 async def test_c_block_build_reports_gcc_tail(monkeypatch, tmp_path):
     root, gcc = _make_workspace(tmp_path)
     monkeypatch.setenv("SIMINTECH_GCC", str(gcc))
@@ -471,6 +582,25 @@ async def test_c_block_generate_reports_missing_dll(monkeypatch, tmp_path):
 
     assert "свежей DLL" in text
     assert "boom" in text
+
+
+def test_generated_dll_uses_default_list_name(tmp_path):
+    """`default.list` не даёт принять чужую свежую DLL за результат."""
+    import time
+
+    root = tmp_path / "codegen"
+    root.mkdir()
+    (root / "default.list").write_text("wanted\n", encoding="utf-8")
+    (root / "wanted.dll").write_bytes(b"wanted")
+    (root / "other.dll").write_bytes(b"other")
+    newer = time.time() + 5
+    (root / "other.dll").touch()
+    import os
+    os.utime(root / "other.dll", (newer, newer))
+
+    found = c_blocks._generated_dll(str(root), time.time() - 10)
+
+    assert found is not None and found.endswith("wanted.dll")
 
 
 @pytest.mark.anyio
