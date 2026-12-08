@@ -133,6 +133,13 @@ SHORT_DESCRIPTIONS = {
         "Удалить строки SignalNames: имена, дубли, диапазон."
     ),
     "connect_branch": "Ветвление от выхода src к входу dst.",
+    "rename_block": (
+        "Переименовать блок через скрипт страницы; COM-путь - молчаливый "
+        "no-op."
+    ),
+    "rename_blocks": (
+        "Переименовать блоки картой имён; временные имена против коллизий."
+    ),
 }
 
 #: Группа инструмента для поиска. Ключ: имя модуля инструмента.
@@ -156,6 +163,7 @@ _MODULE_TAGS = {
     "help": "help",
     "screenshot": "screenshot",
     "signal_table": "blocks",
+    "rename": "blocks",
     "sizes": "blocks",
     "fits": "layout",
     "workflows": "workflow",

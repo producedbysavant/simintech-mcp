@@ -75,6 +75,7 @@ def _denied_names(text: str) -> set[str]:
 #: проект), лишний — соврёт о правке у инструмента чтения.
 _MUTATING_TOOLS = {
     "add_block", "remove_block", "connect", "connect_branch", "connect_ports",
+    "rename_block", "rename_blocks",
     "disconnect_wire",
     "set_block_param", "insert_signals", "remove_signals",
     "fit_port_blocks", "fit_value_labels",
@@ -188,6 +189,7 @@ async def test_all_tools_registered():
         "get_project_config", "set_project_config",
         "add_block", "remove_block", "connect", "connect_branch",
         "connect_ports",
+        "rename_block", "rename_blocks",
         "disconnect_wire", "list_blocks", "list_wires",
         "get_block_params", "set_block_param", "insert_signals",
         "remove_signals", "set_block_size", "fit_port_blocks",
