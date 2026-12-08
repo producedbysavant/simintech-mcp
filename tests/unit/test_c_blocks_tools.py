@@ -262,12 +262,22 @@ async def test_c_block_embed_refuses_without_allow_unsafe(tmp_path):
 @pytest.mark.parametrize("bad", [
     "example.exe",
     (chr(92) * 2) + "server" + chr(92) + "share" + chr(92) + "example.dll",
+    chr(92) + "server" + chr(92) + "share" + chr(92) + "example.dll",
+    chr(92) + "/" + "server" + "/" + "share" + "/" + "example.dll",
+    "/" + "server" + "/" + "share" + "/" + "example.dll",
+    "CON.dll",
     r"..\outside.dll",
     "nested/../outside.dll",
 ])
 def test_dll_reference_rejects_unsafe_paths(bad):
     with pytest.raises(ToolError):
         c_blocks._dll_reference(bad)
+
+
+def test_outdims_caps_dimension_count():
+    with pytest.raises(ToolError) as exc:
+        c_blocks._outdims_literal("1 " * 65)
+    assert "больше предела" in str(exc.value)
 
 
 @pytest.mark.anyio

@@ -87,6 +87,10 @@ def _outdims_parts(text: str) -> List[str]:
     parts = [part for part in re.split(r"[\s,]+", value) if part]
     if not parts:
         raise ToolError(f"outdims={text!r}: не разобрать размерности.")
+    if len(parts) > MAX_C_BLOCK_PORTS:
+        raise ToolError(
+            f"outdims={text!r}: {len(parts)} размерностей больше предела "
+            f"{MAX_C_BLOCK_PORTS}.")
     for part in parts:
         if not part.isdigit() or int(part) < 1:
             raise ToolError(
@@ -175,15 +179,30 @@ def _dll_reference(dll: str) -> str:
     требует `allow_unsafe=True`.
     """
     value = dll.strip()
-    if not value or "\x00" in value:
-        raise ToolError("dll: пустая ссылка или NUL в пути.")
+    if not value or any(ord(ch) < 32 for ch in value):
+        raise ToolError("dll: пустая ссылка или управляющий символ в пути.")
     if not value.lower().endswith(".dll"):
         raise ToolError(f"dll={dll!r}: ожидается файл с расширением .dll.")
-    if value.startswith(("\\\\", "//")):
+    normalized = value.replace("/", "\\")
+    if normalized.startswith("\\\\"):
         raise ToolError(f"dll={dll!r}: UNC и сетевые пути не принимаются.")
-    parts = [part for part in re.split(r"[\\/]", value) if part]
-    if any(part == ".." for part in parts):
+    if normalized.startswith("\\"):
+        raise ToolError(f"dll={dll!r}: путь от корня диска не принимается.")
+    parts = [part for part in normalized.split("\\") if part]
+    if not parts or any(part == ".." for part in parts):
         raise ToolError(f"dll={dll!r}: переход через `..` запрещён.")
+    drive = parts[0]
+    if drive.endswith(":"):
+        if len(drive) != 2 or not drive[0].isalpha():
+            raise ToolError(f"dll={dll!r}: неверный диск в пути.")
+    elif ":" in value:
+        raise ToolError(f"dll={dll!r}: двоеточие допустимо только в имени диска.")
+    reserved = {"CON", "PRN", "AUX", "NUL"}
+    reserved.update(f"COM{i}" for i in range(1, 10))
+    reserved.update(f"LPT{i}" for i in range(1, 10))
+    stem = os.path.splitext(parts[-1])[0].upper()
+    if stem in reserved:
+        raise ToolError(f"dll={dll!r}: зарезервированное имя устройства.")
     return value
 
 
@@ -391,13 +410,14 @@ def c_block_embed(
                 f"out_ports={out_ports}. Число выходов должно совпадать.")
         if not out_ports:
             out_ports = len(dims)
+    _port_limits(nport, out_ports, "c_block_embed")
+    if dims:
         outdims_value = _outdims_literal(outdims)
     elif out_ports:
         dims = ["1"] * out_ports
         outdims_value = "[" + ", ".join(dims) + "]"
     else:
         outdims_value = ""
-    _port_limits(nport, out_ports, "c_block_embed")
     project = session.ensure_project()
     page = project.get_main_page()
     require_stopped(project, "c_block_embed", "Внешняя DLL")
