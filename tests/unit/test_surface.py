@@ -28,6 +28,7 @@ _PLAIN_TOOLS = {
     "forget_experiment",
     "help_text", "project_network_role", "create_pack",
     "search_language_functions", "get_language_function",
+    "c_block_build", "c_block_generate",
 }
 
 
@@ -76,6 +77,7 @@ def _denied_names(text: str) -> set[str]:
 _MUTATING_TOOLS = {
     "add_block", "remove_block", "connect", "connect_branch", "connect_ports",
     "rename_block", "rename_blocks",
+    "add_block_property", "c_block_ports", "c_block_embed",
     "disconnect_wire",
     "set_block_param", "insert_signals", "remove_signals",
     "fit_port_blocks", "fit_value_labels",
@@ -190,6 +192,8 @@ async def test_all_tools_registered():
         "add_block", "remove_block", "connect", "connect_branch",
         "connect_ports",
         "rename_block", "rename_blocks",
+        "add_block_property", "c_block_ports", "c_block_embed",
+        "c_block_build", "c_block_generate",
         "disconnect_wire", "list_blocks", "list_wires",
         "get_block_params", "set_block_param", "insert_signals",
         "remove_signals", "set_block_size", "fit_port_blocks",
