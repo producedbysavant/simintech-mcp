@@ -24,10 +24,11 @@ import os
 import re
 import subprocess
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
 from simintech_api import Block, Page
+from simintech_api.cli_runner import CLIAdapter
 
 from .. import runtime, session
 from ..app import mcp
@@ -48,6 +49,13 @@ MAX_C_BLOCK_PROPERTIES = 64
 #: `mmain.exe` падает на завершении с 0xC0000005 даже после успешной
 #: команды. Ориентир - артефакты, а не код возврата.
 MMAIN_TEARDOWN_CRASH = 3221225477
+
+#: Зарезервированные имена устройств Windows. Проверяются по основе до первой
+#: точки: `NUL.tar.gz` и `CON.foo.dll` равны устройствам `NUL` и `CON`.
+DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)})
 
 
 #: Типы данных `addproperty`/`addparameter` из справки SimInTech.
@@ -92,7 +100,9 @@ def _outdims_parts(text: str) -> List[str]:
             f"outdims={text!r}: {len(parts)} размерностей больше предела "
             f"{MAX_C_BLOCK_PORTS}.")
     for part in parts:
-        if not part.isdigit() or int(part) < 1:
+        # `str.isdigit()` истинен для '²' и других Unicode-цифр, но `int('²')`
+        # падает. Размерность SimInTech - только ASCII-цифры.
+        if not (part.isascii() and part.isdigit()) or int(part) < 1:
             raise ToolError(
                 f"outdims={text!r}: размерность {part!r} не целое > 0.")
     return parts
@@ -149,6 +159,16 @@ def _add_property_once(page: Page, target: Block, *, name: str, caption: str,
     return read.strip()
 
 
+def _device_name(name: str) -> bool:
+    """Имя зарезервированного устройства Windows.
+
+    Windows сопоставляет устройство по основе до первой точки и отбрасывает
+    хвостовые пробелы и точки: `NUL.tar.gz`, `CON.foo.dll` и `aux ` - те же
+    устройства, что `NUL`, `CON` и `AUX`.
+    """
+    return name.split(".", 1)[0].rstrip(" .").upper() in DEVICE_NAMES
+
+
 def _dll_path(root: str, name: str) -> str:
     """Путь DLL внутри workspace: `name` - только имя файла, без пути.
 
@@ -162,6 +182,9 @@ def _dll_path(root: str, name: str) -> str:
         raise ToolError(
             f"name={name!r}: допустимо только имя файла без пути и "
             "разделителей. DLL всегда пишется в workspace.")
+    if _device_name(name):
+        raise ToolError(
+            f"name={name!r}: зарезервированное имя устройства Windows.")
     dll = os.path.join(root, name + ".dll")
     parent = os.path.dirname(os.path.realpath(dll))
     if os.path.normcase(parent) != os.path.normcase(root):
@@ -197,11 +220,7 @@ def _dll_reference(dll: str) -> str:
             raise ToolError(f"dll={dll!r}: неверный диск в пути.")
     elif ":" in value:
         raise ToolError(f"dll={dll!r}: двоеточие допустимо только в имени диска.")
-    reserved = {"CON", "PRN", "AUX", "NUL"}
-    reserved.update(f"COM{i}" for i in range(1, 10))
-    reserved.update(f"LPT{i}" for i in range(1, 10))
-    stem = os.path.splitext(parts[-1])[0].upper()
-    if stem in reserved:
+    if _device_name(parts[-1]):
         raise ToolError(f"dll={dll!r}: зарезервированное имя устройства.")
     return value
 
@@ -226,38 +245,139 @@ def _port_limits(inputs: int, outputs: int, what: str) -> None:
                 f"{MAX_C_BLOCK_PORTS}.")
 
 
+def _read_ports(target: Block, total: int) -> Tuple[List[int], List[int]]:
+    """Режимы и стороны всех портов блока по общему индексу."""
+    modes: List[int] = []
+    sides: List[int] = []
+    for index in range(total):
+        info = target.get_block_port(index).get_info()
+        modes.append(int(info.mode))
+        sides.append(int(info.side))
+    return modes, sides
+
+
 def _set_ports_once(target: Block, *, inputs: int, outputs: int,
                     what: str) -> str:
-    """Создать порты `SetPortCount` и сверить фактические режимы.
+    """Довести порты до `inputs` входов и `outputs` выходов без сброса блока.
 
-    `Count` - общее число портов. Сначала добавляются входы с режимом 0,
-    затем выходы с режимом 1. Имена портов не важны: загрузчик связывает их
-    с внешними переменными DLL по порядку `input:N`/`out:N`.
+    `SetPortCount` принимает **общее** число портов, а `DefaultMode` задаёт
+    режим только новым портам. Прежний цикл с `SetPortCount(1)` срезал уже
+    созданные порты до одного и молча терял их линии. Здесь прежние порты
+    сохраняются: недостающие добавляются в конец, лишние снимаются одним
+    вызовом с уменьшением. Смена роли существующего порта не поддержана:
+    такой запрос отвергается до COM, а не пересобирает блок вслепую.
+
+    Линии удалённых портов снимаются из `session.WIRES`, иначе расстановка
+    работала бы по связям, которых в модели уже нет.
     """
     _port_limits(inputs, outputs, what)
+    wanted_total = inputs + outputs
     client = session.ensure_client()
     try:
-        for index in range(1, inputs + 1):
-            client.call("SetPortCount", int(target.id), index, 0, 0, 0)
-        for index in range(1, outputs + 1):
-            client.call("SetPortCount", int(target.id), inputs + index,
-                        1, 0, 0)
-        total = int(target.get_port_count())
-        modes = [int(target.get_block_port(index).get_info().mode)
-                 for index in range(total)]
+        name = str(target.get_name())
+    except Exception:                                            # noqa: BLE001
+        name = ""
+    try:
+        current_total = int(target.get_port_count())
+        modes, _sides = _read_ports(target, current_total)
+    except Exception as exc:                                      # noqa: BLE001
+        raise ToolError(
+            f"{what}: порты не прочитаны ({type(exc).__name__}: {exc}); "
+            "порты не менялись.") from exc
+    actual_in = modes.count(0)
+    actual_out = modes.count(1)
+    note = ""
+    try:
+        if current_total == wanted_total:
+            if (actual_in, actual_out) != (inputs, outputs):
+                raise ToolError(
+                    f"{what}: сейчас {actual_in} входов и {actual_out} "
+                    f"выходов, а запрошено {inputs} и {outputs}. Смена роли "
+                    "существующего порта не поддержана: пересоберите блок "
+                    "(`c_block_embed`) или снимите лишние порты отдельным "
+                    "прогоном.")
+        elif current_total < wanted_total:
+            other = current_total - actual_in - actual_out
+            need_in = inputs - actual_in
+            need_out = outputs - actual_out
+            if other or need_in < 0 or need_out < 0:
+                raise ToolError(
+                    f"{what}: сейчас {actual_in} входов и {actual_out} "
+                    f"выходов (портов {current_total}), запрошено {inputs} и "
+                    f"{outputs}. Добавлением портов это не исправить: смена "
+                    "роли существующего порта не поддержана, пересоберите "
+                    "блок (`c_block_embed`).")
+            index = current_total
+            for _ in range(need_in):
+                index += 1
+                client.call("SetPortCount", int(target.id), index, 0, 0, 0)
+            for _ in range(need_out):
+                index += 1
+                client.call("SetPortCount", int(target.id), index, 1, 0, 1)
+        else:
+            kept = modes[:wanted_total]
+            if (kept.count(0), kept.count(1)) != (inputs, outputs):
+                raise ToolError(
+                    f"{what}: уменьшение до {wanted_total} портов удалило бы "
+                    f"порты не тех ролей (сейчас {actual_in} входов и "
+                    f"{actual_out} выходов, запрошено {inputs} и {outputs}). "
+                    "Пересоберите блок (`c_block_embed`).")
+            if wanted_total == 0:
+                raise ToolError(
+                    f"{what}: удаление всех портов не поддержано; оставьте "
+                    "хотя бы один порт или пересоберите блок.")
+            client.call("SetPortCount", int(target.id), wanted_total, 0, 0, 0)
+            removed = [record for record in session.WIRES
+                       if (record[3] == name and record[4] >= inputs)
+                       or (record[1] == name and record[2] >= outputs)]
+            forgotten = 0
+            seen: set[int] = set()
+            for record in removed:
+                wire_id = getattr(record[0], "id", None)
+                if wire_id is None:
+                    continue
+                wire_id = int(wire_id)
+                if wire_id in seen:
+                    continue
+                seen.add(wire_id)
+                try:
+                    session.forget_wire(wire_id)
+                    forgotten += 1
+                except Exception:                                # noqa: BLE001
+                    continue
+            if forgotten:
+                note = (f" Сняты записи реестра о линиях удалённых портов: "
+                        f"{forgotten}.")
+    except ToolError:
+        raise
     except Exception as exc:                                      # noqa: BLE001
         raise ToolError(
             f"{what}: порты не созданы ({type(exc).__name__}: {exc}). "
             "Блок мог остаться с частью портов; сверьте через "
             "`get_block_params`.") from exc
-    actual_in = modes.count(0)
-    actual_out = modes.count(1)
-    if (actual_in, actual_out) != (inputs, outputs):
+    try:
+        total = int(target.get_port_count())
+        final_modes, final_sides = _read_ports(target, total)
+    except Exception as exc:                                      # noqa: BLE001
+        raise ToolError(
+            f"{what}: порты не перечитаны ({type(exc).__name__}: {exc}); "
+            "сверьте блок через `get_block_params`.") from exc
+    final_in = final_modes.count(0)
+    final_out = final_modes.count(1)
+    if total != wanted_total or (final_in, final_out) != (inputs, outputs):
         raise ToolError(
             f"{what}: запрошено {inputs} входов и {outputs} выходов, "
-            f"получено {actual_in} и {actual_out}. Сверьте блок и повторите; "
-            "неподключённый вход оставит расчёт в состоянии 0.")
-    return f"{actual_in} входов, {actual_out} выходов"
+            f"получено {final_in} и {final_out} ({total} портов). Сверьте "
+            "блок и повторите; неподключённый вход оставит расчёт в "
+            "состоянии 0.")
+    wrong_side = 0
+    for mode, side in zip(final_modes, final_sides):
+        if (mode == 0 and side != 0) or (mode == 1 and side != 1):
+            wrong_side += 1
+    if wrong_side:
+        note += (f" Сторона {wrong_side} порт(ов) не вход-слева/выход-справа: "
+                 "среда не применила DefaultSide, сверьте раскладку.")
+    return f"{final_in} входов, {final_out} выходов{note}"
 
 
 @mcp.tool(title="Добавить свойство блока",
@@ -310,13 +430,17 @@ def add_block_property(
 
 @mcp.tool(title="Порты DLL-блока", annotations={"readOnlyHint": False})
 @runtime.com_threaded(mutates_project=True)
-def c_block_ports(block: str, inputs: int, outputs: int) -> str:
-    """Создать входные и выходные порты блока «Внешняя DLL».
+def c_block_ports(block: str, inputs: int, outputs: int,
+                  outdims: str = "") -> str:
+    """Создать или поправить порты блока «Внешняя DLL».
 
     Свойства `nport` и `outdims` сами порты не создают: живой замер
     08.12.2026 показал, что нужен `SetPortCount`. Загрузчик связывает порты
     с внешними переменными DLL по порядку: входы с `input:0`, `input:1`,
     выходы с `out:0`, `out:1`. Имена портов на это не влияют.
+
+    **Число элементов `outdims` равно числу выходов**, иначе загрузчик отдаёт
+    нули. Если `outdims` не задан, а выходы есть, ответ об этом напоминает.
 
     **Каждый вход обязан быть соединён.** Неподключённый вход оставляет
     `ProjectStart` в состоянии 0 без сообщения, и расчёт молча не идёт.
@@ -325,26 +449,53 @@ def c_block_ports(block: str, inputs: int, outputs: int) -> str:
         block: имя блока или id на главной странице.
         inputs: число входных портов, 0..64.
         outputs: число выходных портов, 0..64.
+        outdims: размерности выходов, например `[1, 1]`; число элементов
+            должно совпадать с `outputs`.
     """
     project = session.ensure_project()
     page = project.get_main_page()
     target = resolve_block(page, block)
     if target is None:
         return missing_block(block)
-    _port_limits(inputs, outputs, f"блок '{target.get_name()}'")
+    what = f"блок '{target.get_name()}'"
+    _port_limits(inputs, outputs, what)
+    dims = _outdims_parts(outdims)
+    if dims and len(dims) != outputs:
+        raise ToolError(
+            f"outdims={outdims!r}: {len(dims)} размерностей, а outputs="
+            f"{outputs}. Число выходов должно совпадать.")
+    outdims_value = _outdims_literal(outdims) if dims else ""
     require_stopped(project, "c_block_ports", "Порты")
     activate_or_refuse(page, action="c_block_ports: порты не созданы")
     try:
         target.set_property("nport", inputs)
+    except Exception as exc:                                      # noqa: BLE001
+        raise ToolError(
+            f"{what} (id={target.id}): nport={inputs} не записан "
+            f"({type(exc).__name__}: {exc}); порты не менялись."
+        ) from exc
+    if outdims_value:
+        try:
+            target.set_property("outdims", outdims_value)
+        except Exception as exc:                                  # noqa: BLE001
+            raise ToolError(
+                f"{what} (id={target.id}): outdims={outdims_value!r} не "
+                f"записан ({type(exc).__name__}: {exc}); порты не менялись."
+            ) from exc
+    try:
         target.init()
     except Exception as exc:                                      # noqa: BLE001
         raise ToolError(
-            f"блок '{target.get_name()}' (id={target.id}): nport={inputs} "
-            f"не записан ({type(exc).__name__}: {exc}); порты не менялись."
+            f"{what} (id={target.id}): nport={inputs} записан, но InitBlock "
+            f"не выполнен ({type(exc).__name__}: {exc}); пины не менялись. "
+            "Перечитайте параметр и пины и повторите."
         ) from exc
-    note = _set_ports_once(target, inputs=inputs, outputs=outputs,
-                           what=f"блок '{target.get_name()}'")
-    return (f"Блок '{target.get_name()}' (id={target.id}): {note}. "
+    note = _set_ports_once(target, inputs=inputs, outputs=outputs, what=what)
+    tail = ""
+    if outputs and not dims:
+        tail = (f" outdims не задан: его элементов должно быть столько же, "
+                f"сколько выходов ({outputs}), иначе загрузчик отдаст нули.")
+    return (f"Блок '{target.get_name()}' (id={target.id}): {note}.{tail} "
             "Каждый вход соедините с источником, иначе расчёт останется в "
             "состоянии 0.")
 
@@ -493,6 +644,11 @@ def c_block_build(
     if not os.path.isfile(gcc):
         raise ToolError(f"компилятор не найден: {gcc!r}; задайте SIMINTECH_GCC.")
     dll = _dll_path(root, name)
+    stale = _remove_output(dll)
+    if stale is not None:
+        raise ToolError(
+            f"прежний {dll!r} не удалён ({stale}); сборка не начата, старый "
+            "DLL остался на месте.")
     cmd = [gcc, "-shared", "-o", dll, "-m64" if arch == "x64" else "-m32",
            "-s", os.path.join("src", "example.c"),
            os.path.join("src", "example.def"),
@@ -504,32 +660,60 @@ def c_block_build(
         proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True,
                               timeout=180)
     except OSError as exc:
-        raise ToolError(f"компилятор не запущен: {exc}") from exc
+        raise ToolError(
+            f"компилятор не запущен: {exc}."
+            + _partial_note(_remove_output(dll))) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ToolError("сборка не завершилась за 180 с.") from exc
+        raise ToolError(
+            "сборка не завершилась за 180 с."
+            + _partial_note(_remove_output(dll))) from exc
     output = (_console(proc.stdout) + _console(proc.stderr)).strip()
     if proc.returncode != 0:
         tail = output[-2000:] if output else "без сообщений"
-        raise ToolError(f"gcc вернул {proc.returncode}. Хвост вывода:\n{tail}")
+        raise ToolError(
+            f"gcc вернул {proc.returncode}. Хвост вывода:\n{tail}"
+            + _partial_note(_remove_output(dll)))
     if not os.path.isfile(dll):
         raise ToolError(f"gcc завершился успешно, но {dll!r} нет.")
     return (f"Собрано: {dll} ({os.path.getsize(dll)} байт, {arch}). "
             f"Вывод gcc: {output[-500:] if output else 'без сообщений'}")
 
 
+def _remove_output(path: str) -> Optional[str]:
+    """Удалить прежний или частичный DLL; вернуть причину, если не вышло."""
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _partial_note(problem: Optional[str]) -> str:
+    """Приписка об оставшемся после сбоя DLL (пусто, если файла нет)."""
+    if problem is None:
+        return ""
+    return f" Частичный DLL удалить не удалось: {problem}."
+
+
 def _console(blob: object) -> str:
-    """Вывод процесса строкой: байты пробуются как UTF-8, затем как cp1251."""
+    """Вывод процесса строкой: UTF-8, затем кодировки `CLIAdapter._decode`.
+
+    gcc под Windows отдаёт cp1251, mmain - cp1251 или cp866. Общий декодер
+    CLI-адаптера не копируется: одна копия порядка кодировок на проект.
+    """
     if blob is None:
         return ""
     if isinstance(blob, str):
         return blob
     if isinstance(blob, (bytes, bytearray)):
-        for encoding in ("utf-8", "cp1251"):
-            try:
-                return bytes(blob).decode(encoding)
-            except UnicodeDecodeError:
-                continue
-        return bytes(blob).decode("utf-8", errors="replace")
+        data = bytes(blob)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            # CLI-адаптер не выставляет декодер публично, а своя копия порядка
+            # кодировок разошлась бы с ним (находка ревью PR #302).
+            return CLIAdapter._decode(data)  # pyright: ignore[reportPrivateUsage]
     return str(blob)
 
 

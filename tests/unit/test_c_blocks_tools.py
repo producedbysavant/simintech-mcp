@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -24,18 +25,20 @@ from _support import _FakePage, _StateStub, _error, _text
 
 
 class _PortInfo:
-    def __init__(self, mode: int) -> None:
+    def __init__(self, mode: int, side: int = 0) -> None:
         self.mode = mode
+        self.side = side
 
 
 class _Port:
-    """Порт подделки: важен только режим 0/1."""
+    """Порт подделки: режим 0/1 и сторона 0 (слева) или 1 (справа)."""
 
-    def __init__(self, mode: int) -> None:
+    def __init__(self, mode: int, side: int = 0) -> None:
         self.mode = mode
+        self.side = side
 
     def get_info(self) -> _PortInfo:
-        return _PortInfo(self.mode)
+        return _PortInfo(self.mode, self.side)
 
 
 class _Block:
@@ -48,6 +51,7 @@ class _Block:
         self.class_name = class_name
         self.props: dict[str, object] = {}
         self.fail_on: str | None = None
+        self.fail_init = False
         self.inited = False
         self.ports: list[_Port] = []
 
@@ -61,6 +65,8 @@ class _Block:
         return self
 
     def init(self):
+        if self.fail_init:
+            raise RuntimeError("COM отверг InitBlock")
         self.inited = True
         return self
 
@@ -81,9 +87,37 @@ class _PortClient:
     def call(self, name: str, *args: object) -> int:
         self.calls.append((name, args))
         if name == "SetPortCount":
+            _block_id, count, mode, _type, side = args
+            count = int(count)
+            del self.block.ports[count:]
+            while len(self.block.ports) < count:
+                self.block.ports.append(_Port(int(mode), int(side)))
+        return 0
+
+
+class _NoopPortClient:
+    """COM-клиент, который принимает вызовы, но порты не меняет."""
+
+    def __init__(self, block: _Block) -> None:
+        self.block = block
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def call(self, name: str, *args: object) -> int:
+        self.calls.append((name, args))
+        return 0
+
+
+class _LeftSideClient:
+    """`SetPortCount` создаёт порт с режимом, но сторону держит слева."""
+
+    def __init__(self, block: _Block) -> None:
+        self.block = block
+
+    def call(self, name: str, *args: object) -> int:
+        if name == "SetPortCount":
             _block_id, count, mode, _type, _side = args
             while len(self.block.ports) < int(count):
-                self.block.ports.append(_Port(int(mode)))
+                self.block.ports.append(_Port(int(mode), 0))
         return 0
 
 
@@ -245,6 +279,13 @@ def test_outdims_rejects_non_positive_dimension():
     assert "не целое > 0" in str(exc.value)
 
 
+def test_outdims_rejects_superscript_digit():
+    """`str.isdigit()` истинен для '²', но int('²') падает; отказ - ToolError."""
+    with pytest.raises(ToolError) as exc:
+        c_blocks._outdims_literal("²")
+    assert "не целое" in str(exc.value)
+
+
 @pytest.mark.parametrize("bad", ["[1, 0]", "[1, 1", "1, [2]"])
 def test_outdims_rejects_malformed_array(bad):
     with pytest.raises(ToolError):
@@ -272,6 +313,23 @@ async def test_c_block_embed_refuses_without_allow_unsafe(tmp_path):
 def test_dll_reference_rejects_unsafe_paths(bad):
     with pytest.raises(ToolError):
         c_blocks._dll_reference(bad)
+
+
+@pytest.mark.parametrize("bad", [
+    "NUL.tar.gz.dll",
+    "CON.foo.dll",
+    "COM1.x.dll",
+    "aux .dll",
+])
+def test_dll_reference_rejects_multidot_device_names(bad):
+    """Windows считает устройством имя до первой точки, а не последнюю основу."""
+    with pytest.raises(ToolError):
+        c_blocks._dll_reference(bad)
+
+
+def test_dll_path_rejects_device_name(tmp_path):
+    with pytest.raises(ToolError):
+        c_blocks._dll_path(str(tmp_path), "NUL")
 
 
 def test_outdims_caps_dimension_count():
@@ -306,6 +364,7 @@ async def test_c_block_embed_rejects_outdims_count_mismatch(monkeypatch):
          "allow_unsafe": True})
 
     assert "Число выходов должно совпадать" in text
+    assert page._created == []
 
 
 @pytest.mark.anyio
@@ -355,9 +414,109 @@ def test_set_ports_once_creates_inputs_then_outputs(monkeypatch):
     assert client.calls == [
         ("SetPortCount", (100, 1, 0, 0, 0)),
         ("SetPortCount", (100, 2, 0, 0, 0)),
-        ("SetPortCount", (100, 3, 1, 0, 0)),
+        ("SetPortCount", (100, 3, 1, 0, 1)),
     ]
     assert [port.get_info().mode for port in block.ports] == [0, 0, 1]
+    assert [port.get_info().side for port in block.ports] == [0, 0, 1]
+
+
+def _wire(wire_id: int) -> object:
+    """Подделка линии реестра: `forget_wire` читает только `id`."""
+    return SimpleNamespace(id=wire_id)
+
+
+def test_set_ports_once_grows_without_resetting_existing_ports(monkeypatch):
+    """Рост не сбрасывает блок до одного порта: линии прежних входов живы."""
+    block = _Block("dll", 100)
+    block.ports = [_Port(0), _Port(0)]
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+
+    note = c_blocks._set_ports_once(block, inputs=3, outputs=1,
+                                    what="блок 'dll'")
+
+    assert client.calls == [
+        ("SetPortCount", (100, 3, 0, 0, 0)),
+        ("SetPortCount", (100, 4, 1, 0, 1)),
+    ]
+    assert [port.get_info().mode for port in block.ports] == [0, 0, 0, 1]
+    assert note == "3 входов, 1 выходов"
+
+
+def test_set_ports_once_shrinks_and_forgets_removed_wires(monkeypatch):
+    block = _Block("dll", 100)
+    block.ports = [_Port(0), _Port(0), _Port(0)]
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+    monkeypatch.setattr(session, "WIRES", [
+        (_wire(1), "src", 0, "dll", 0),
+        (_wire(2), "src", 0, "dll", 2),
+    ])
+
+    note = c_blocks._set_ports_once(block, inputs=1, outputs=0,
+                                    what="блок 'dll'")
+
+    assert client.calls == [("SetPortCount", (100, 1, 0, 0, 0))]
+    assert [record[0].id for record in session.WIRES] == [1]
+    assert "Сняты записи реестра о линиях удалённых портов: 1" in note
+
+
+def test_set_ports_once_rejects_total_mismatch(monkeypatch):
+    """Режимы совпали, но лишний порт остался: успеха быть не должно."""
+    block = _Block("dll", 100)
+    block.ports = [_Port(0), _Port(0), _Port(2)]
+    client = _NoopPortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+
+    with pytest.raises(ToolError) as exc:
+        c_blocks._set_ports_once(block, inputs=2, outputs=0, what="блок 'dll'")
+
+    assert "получено" in str(exc.value)
+    assert "3 портов" in str(exc.value)
+
+
+def test_set_ports_once_notes_wrong_side(monkeypatch):
+    block = _Block("dll", 100)
+    monkeypatch.setattr(c_blocks.session, "ensure_client",
+                        lambda: _LeftSideClient(block))
+
+    note = c_blocks._set_ports_once(block, inputs=0, outputs=1,
+                                    what="блок 'dll'")
+
+    assert "сторон" in note.lower()
+
+
+def test_set_ports_once_keeps_existing_output_when_growing(monkeypatch):
+    """Существующий выход сохраняется: недостающий вход добавляется в конец."""
+    block = _Block("dll", 100)
+    block.ports = [_Port(1, 1)]
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+    monkeypatch.setattr(session, "WIRES", [
+        (_wire(5), "dll", 0, "dst", 0),
+    ])
+
+    note = c_blocks._set_ports_once(block, inputs=1, outputs=1,
+                                    what="блок 'dll'")
+
+    assert client.calls == [("SetPortCount", (100, 2, 0, 0, 0))]
+    assert [port.get_info().mode for port in block.ports] == [1, 0]
+    assert len(session.WIRES) == 1
+    assert "Сняты" not in note
+
+
+def test_set_ports_once_refuses_mode_conversion(monkeypatch):
+    """Смена роли существующего порта отвергается до COM."""
+    block = _Block("dll", 100)
+    block.ports = [_Port(1, 1), _Port(1, 1)]
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+
+    with pytest.raises(ToolError) as exc:
+        c_blocks._set_ports_once(block, inputs=1, outputs=1, what="блок 'dll'")
+
+    assert "Смена роли" in str(exc.value)
+    assert client.calls == []
 
 
 @pytest.mark.anyio
@@ -388,6 +547,67 @@ async def test_c_block_ports_rejects_out_of_range(monkeypatch):
         "c_block_ports", {"block": "dll", "inputs": -1, "outputs": 1})
 
     assert "вне пределов" in text
+
+
+@pytest.mark.anyio
+async def test_c_block_ports_reports_init_failure_after_nport_written(
+        monkeypatch):
+    """`init` упал после записи nport: сообщение не вправе говорить "не записан"."""
+    block = _Block("dll", 100)
+    block.fail_init = True
+    page = _Page({"dll": block})
+    _install(monkeypatch, page)
+
+    text = await _error(
+        "c_block_ports", {"block": "dll", "inputs": 1, "outputs": 1})
+
+    assert "nport=1 записан, но InitBlock не выполнен" in text
+    assert "nport=1 не записан" not in text
+    assert block.ports == []
+
+
+@pytest.mark.anyio
+async def test_c_block_ports_writes_outdims(monkeypatch):
+    block = _Block("dll", 100)
+    page = _Page({"dll": block})
+    _install(monkeypatch, page)
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+
+    text = _text(await mcp.call_tool(
+        "c_block_ports",
+        {"block": "dll", "inputs": 1, "outputs": 2, "outdims": "[1, 3]"}))
+
+    assert block.props["outdims"] == "[1, 3]"
+    assert "1 входов, 2 выходов" in text
+
+
+@pytest.mark.anyio
+async def test_c_block_ports_rejects_outdims_mismatch(monkeypatch):
+    block = _Block("dll", 100)
+    page = _Page({"dll": block})
+    _install(monkeypatch, page)
+
+    text = await _error(
+        "c_block_ports",
+        {"block": "dll", "inputs": 1, "outputs": 2, "outdims": "[1]"})
+
+    assert "совпадать" in text
+    assert "outdims" not in block.props
+
+
+@pytest.mark.anyio
+async def test_c_block_ports_warns_when_outdims_missing(monkeypatch):
+    block = _Block("dll", 100)
+    page = _Page({"dll": block})
+    _install(monkeypatch, page)
+    client = _PortClient(block)
+    monkeypatch.setattr(c_blocks.session, "ensure_client", lambda: client)
+
+    text = _text(await mcp.call_tool(
+        "c_block_ports", {"block": "dll", "inputs": 1, "outputs": 2}))
+
+    assert "outdims" in text
 
 
 @pytest.mark.anyio
@@ -533,6 +753,52 @@ async def test_c_block_build_reports_gcc_tail(monkeypatch, tmp_path):
     assert "x" * 2500 not in text
 
 
+def test_console_decodes_utf8_output():
+    assert c_blocks._console("собрано\n".encode("utf-8")) == "собрано\n"
+
+
+@pytest.mark.anyio
+async def test_c_block_build_removes_stale_dll_before_build(
+        monkeypatch, tmp_path):
+    """Прежний DLL удаляется до сборки, как `del /q` в шаблоне вендора."""
+    root, gcc = _make_workspace(tmp_path)
+    stale = root / "example.dll"
+    stale.write_bytes(b"stale")
+    monkeypatch.setenv("SIMINTECH_GCC", str(gcc))
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(c_blocks.subprocess, "run", fake_run)
+
+    text = await _error(
+        "c_block_build",
+        {"workspace": str(root), "name": "example", "allow_unsafe": True})
+
+    assert "нет" in text
+    assert not stale.exists()
+
+
+@pytest.mark.anyio
+async def test_c_block_build_removes_partial_dll_on_failure(
+        monkeypatch, tmp_path):
+    root, gcc = _make_workspace(tmp_path)
+    monkeypatch.setenv("SIMINTECH_GCC", str(gcc))
+
+    def fake_run(cmd, **kwargs):
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"partial")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(c_blocks.subprocess, "run", fake_run)
+
+    text = await _error(
+        "c_block_build",
+        {"workspace": str(root), "name": "example", "allow_unsafe": True})
+
+    assert "gcc вернул 1" in text
+    assert not (root / "example.dll").exists()
+
+
 def _make_codegen(tmp_path: Path):
     root = tmp_path / "codegen"
     root.mkdir()
@@ -614,8 +880,8 @@ def test_generated_dll_uses_default_list_name(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_c_block_generate_rejects_unexpected_exit_code(monkeypatch,
-                                                              tmp_path):
+async def test_c_block_generate_rejects_unexpected_exit_code(
+        monkeypatch, tmp_path):
     root, prt, conf, mmain = _make_codegen(tmp_path)
     monkeypatch.setenv("SIMINTECH_MMAIN", str(mmain))
 
