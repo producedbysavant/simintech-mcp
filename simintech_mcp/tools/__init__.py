@@ -5,15 +5,16 @@
 импортировал, молча не отдаст свои инструменты в `tools/list`.
 """
 
-from . import (annotations, block_script, blocks, check_model, experiments,
-               files, fits, help, layout, model_ir, model_text, pack,
-               page_script, project, rename, screenshot, signal_table,
+from . import (annotations, block_script, blocks, c_blocks, check_model,
+               experiments, files, fits, help, layout, model_ir, model_text,
+               pack, page_script, project, rename, screenshot, signal_table,
                simulation, sizes, submodel, system_spec, wires, workflows)
 
 __all__ = [
     "annotations",
     "block_script",
     "blocks",
+    "c_blocks",
     "check_model",
     "experiments",
     "files",
