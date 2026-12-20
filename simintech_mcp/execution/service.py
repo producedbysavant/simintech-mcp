@@ -10,9 +10,11 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, cast
 
+from .. import route_manifest
 from .mode import (
+    ExecutionMode,
     ExecutionPolicy,
     PolicyConfigurationError,
     PolicyRefusal,
@@ -77,14 +79,46 @@ def clear_probe() -> None:
         _last_probe_record = None
 
 
+def _unverified_auto_refusal(plan: RoutePlan,
+                             policy: ExecutionPolicy) -> PolicyRefusal:
+    status = plan.status or "неизвестен"
+    detail = (
+        f"маршрут {plan.route_id or plan.variant} имеет статус {status}; "
+        f"режим auto исполняет только verified файловые, CLI и пассивные "
+        f"маршруты и не подменяет его COM")
+    hint = (
+        "Задайте SIMINTECH_MCP_BACKEND=cli для явного CLI-режима или "
+        "SIMINTECH_MCP_BACKEND=com для живой сессии; статус маршрута "
+        "появится в simintech://capabilities после стендовой пробы.")
+    info = PolicyRefusalInfo(
+        code="route_unverified_by_mode",
+        mode=policy.mode.value,
+        operation=plan.tool,
+        requested=plan.kind.value,
+        reason=detail,
+        hint=hint,
+    )
+    return PolicyRefusal(info)
+
+
+def _check_auto_verified(plan: RoutePlan,
+                         policy: ExecutionPolicy) -> None:
+    if policy.mode is not ExecutionMode.AUTO:
+        return
+    if plan.status != route_manifest.STATUS_VERIFIED:
+        raise _unverified_auto_refusal(plan, policy)
+
+
 def enforce_plan(plan: RoutePlan, policy: ExecutionPolicy) -> None:
     """Проверить план маршрута против политики и отказать до эффектов."""
     if plan.kind in (RouteKind.FILE, RouteKind.PASSIVE):
+        _check_auto_verified(plan, policy)
         return
     if plan.kind is RouteKind.CLI:
         info = policy.process_refusal(plan.tool, plan.reason)
         if info is not None:
             raise PolicyRefusal(info)
+        _check_auto_verified(plan, policy)
         return
     info = policy.com_refusal(plan.tool, plan.reason)
     if info is not None:
@@ -151,9 +185,9 @@ def session_snapshot() -> Dict[str, Any]:
     """Пассивное состояние сессии без пробного COM-вызова."""
     from .. import com_mutex, session
 
-    client = session.current_client()
-    project = session.current_project()
-    pack = session.current_pack()
+    client: Any = cast(Any, session.current_client())  # pyright: ignore
+    project: Any = cast(Any, session.current_project())  # pyright: ignore
+    pack: Any = cast(Any, session.current_pack())  # pyright: ignore
     try:
         project_label = session.project_label()
     except Exception:                                         # noqa: BLE001

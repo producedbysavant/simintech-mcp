@@ -73,9 +73,12 @@ def _com_session_active() -> bool:
     """
     try:
         from . import session as _session
-        if (_session.current_client() is not None
-                or _session.current_project() is not None
-                or _session.current_pack() is not None):
+        current_client: Any = cast(Any, _session.current_client())  # pyright: ignore
+        current_project: Any = cast(Any, _session.current_project())  # pyright: ignore
+        current_pack: Any = cast(Any, _session.current_pack())  # pyright: ignore
+        if (current_client is not None
+                or current_project is not None
+                or current_pack is not None):
             return True
     except Exception:                                         # noqa: BLE001
         pass
@@ -304,7 +307,7 @@ def _force_rescue() -> str:
     global _stuck_call
     from . import session as _session
 
-    client = _session.current_client()
+    client: Any = cast(Any, _session.current_client())  # pyright: ignore
     pid = getattr(client, "session_pid", None) if client is not None else None
     owned = False
     if client is not None:
@@ -606,9 +609,11 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
         plan = execution.enforce_tool_route(
             fn.__name__, args, kwargs,
             default_kind=execution.RouteKind.COM)
-        if plan.kind is execution.RouteKind.PASSIVE:
-            # Пассивный маршрут (status) не входит в COM-пул и не требует
-            # executor даже в режиме com: подключение не выполняется.
+        if plan.kind in (execution.RouteKind.PASSIVE,
+                         execution.RouteKind.FILE):
+            # Пассивный и файловый маршруты не входят в COM-пул и не требуют
+            # executor даже в режиме com: подключение не выполняется, а
+            # строгий режим не видит ни одного COM- или процесс-вызова.
             result = _call_guarded(fn, args, kwargs)
             if mutates_project:
                 result = _append_mutation_note(result)

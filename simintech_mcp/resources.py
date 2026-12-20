@@ -46,21 +46,41 @@ def _catalog_order(classes: List[str]) -> List[str]:
     return sorted(supported) + sorted(set(classes) - SUPPORTED_COM_BLOCK_CLASSES)
 
 
+def _capabilities_report_text(fmt: str = "text") -> str:
+    """Пассивный отчёт `simintech-capabilities/1` в запрошенном формате."""
+    try:
+        policy = execution.current_policy()
+        mode = fmt.strip().lower() if fmt else "text"
+        if mode in ("", "text"):
+            report = capabilities.capabilities_report(
+                None, mode=policy, format="text")
+            return report if isinstance(report, str) else str(report)
+        if mode in ("json", "structure", "dict"):
+            report = capabilities.capabilities_report(
+                None, mode=policy, format=mode)
+            return report if isinstance(report, str) else str(report)
+        return (f"ERROR: неизвестный формат отчёта возможностей: {fmt!r}; "
+                "допустимы text, json, structure.")
+    except Exception as exc:                                  # noqa: BLE001
+        return f"ERROR: отчет о возможностях недоступен: {exc}"
+
+
 @mcp.resource("simintech://capabilities")
 def resource_capabilities() -> str:
     """Возможности сред исполнения: COM, CLI, скрипты, файлы.
 
-    Пассивный отчёт: не запускает проб и не поднимает SimInTech. Доступность
-    сред учитывает режим исполнения из окружения.
+    Пассивный отчёт `simintech-capabilities/1`: не запускает проб, COM и
+    процессов; режим и доступность маршрутов учитывают политику Task 1.
+    Машинная форма: `simintech://capabilities/json` или
+    `simintech://capabilities/structure`.
     """
-    try:
-        policy = execution.current_policy()
-        context = policy.capability_context()
-        report = capabilities.capabilities_report(context)
-        text = report if isinstance(report, str) else str(report)
-        return f"Режим исполнения: {policy.describe()}\n{text}"
-    except Exception as exc:                                  # noqa: BLE001
-        return f"ERROR: отчет о возможностях недоступен: {exc}"
+    return _capabilities_report_text("text")
+
+
+@mcp.resource("simintech://capabilities/{format}")
+def resource_capabilities_format(format: str) -> str:
+    """Машинная форма отчёта возможностей: text, json или structure."""
+    return _capabilities_report_text(format)
 
 
 @mcp.resource("simintech://status")

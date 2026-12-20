@@ -1,7 +1,11 @@
 """Возможности операций и выбор среды исполнения (COM, CLI, файл).
 
 Модуль описывает, какая операция на каком бэкенде допустима и при каких
-условиях выбор запрещен. Правила из проектной спецификации:
+условиях выбор запрещен, а отчёт ``simintech-capabilities/1`` связывает
+старые 26 операций с явным реестром маршрутов всех 81 инструмента
+(``route_manifest.py``). Статусы ``verified/unverified/unsupported`` не
+завышаются, а блокировка режимом хранится отдельно от ``unsupported``.
+Правила из проектной спецификации:
 
 * живая COM-сессия с несохраненными правками запрещает CLI (CLI читает диск,
   а не память живого проекта);
@@ -22,6 +26,8 @@ import json
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple, Union
+
+from . import route_manifest
 
 
 # ─── Типы ─────────────────────────────────────────────────────────
@@ -65,6 +71,12 @@ class OperationCapability:
     needs_license: bool = False
     com_only_reason: Optional[str] = None
     limitations: Tuple[str, ...] = ()
+    #: Инструменты MCP, реально покрывающие операцию (explicit mapping).
+    mcp_tools: Tuple[str, ...] = ()
+    #: Есть ли зарегистрированный MCP-обработчик операции.
+    implemented: bool = True
+    #: Будущая операция без MCP-входа (не вызываемый инструмент).
+    planned: bool = False
 
     def __post_init__(self) -> None:
         # Принимаем и строки, и перечисления: реестр пишется компактно, а
@@ -75,6 +87,7 @@ class OperationCapability:
             tuple(Backend(item) for item in self.backends),
         )
         object.__setattr__(self, "limitations", tuple(self.limitations))
+        object.__setattr__(self, "mcp_tools", tuple(self.mcp_tools))
 
 
 @dataclass(frozen=True)
@@ -154,6 +167,13 @@ _LIVE_READ_LIMITS = (
 
 def _cap(operation: str, backends: Sequence[Backend],
          **kwargs: Any) -> OperationCapability:
+    if "mcp_tools" not in kwargs:
+        tools = route_manifest.LEGACY_OPERATION_TOOLS.get(operation)
+        if tools is not None:
+            kwargs["mcp_tools"] = tools
+            if not tools:
+                kwargs.setdefault("implemented", False)
+                kwargs.setdefault("planned", True)
     return OperationCapability(
         operation=operation,
         backends=tuple(backends),
@@ -426,7 +446,13 @@ OPERATIONS: Dict[str, OperationCapability] = {
 #: Синонимы имен операций, встречающиеся в старых инструментах.
 OPERATION_ALIASES: Dict[str, str] = {
     "save_screenshot": "screenshot",
+    "insert_signals": "signal_table",
+    "remove_signals": "signal_table",
 }
+
+#: Явные соответствия старых 26 ключей OPERATIONS инструментам MCP.
+LEGACY_OPERATION_TOOLS: Dict[str, Tuple[str, ...]] = (
+    route_manifest.LEGACY_OPERATION_TOOLS)
 
 #: Псевдонимы реестра для внешних импортов.
 CAPABILITIES = OPERATIONS
@@ -566,6 +592,7 @@ def select_backend(
         request: Optional[Union[str, CapabilityRequest,
                                 OperationCapability]] = None,
         backend: Optional[Union[Backend, str]] = None,
+        mode: Optional[str] = None,
         **context_fields: Any) -> Backend:
     """Выбрать бэкенд для операции с учетом состояния и правил безопасности.
 
@@ -605,6 +632,22 @@ def select_backend(
         cap = get_capability(op_value)
 
     ctx = _coerce_context(ctx_arg, context_fields)
+
+    if mode is not None and str(mode).strip().lower() == "auto":
+        # Строгий auto выбирает только verified маршруты file/CLI/passive:
+        # COM запрещён, unverified и несмонтированный обработчик не
+        # исполняются и не подменяются COM.
+        ctx = replace(ctx, com_available=False, contour_available=False,
+                      page_script_available=False)
+        status = route_manifest.legacy_operation_status(cap.operation)
+        if status != route_manifest.STATUS_VERIFIED:
+            raise CapabilityError(
+                f"{cap.operation}: режим auto исполняет только verified "
+                f"маршруты; статус операции {status}",
+                operation=cap.operation,
+                reasons=(
+                    f"{cap.operation}: маршрут имеет статус {status} "
+                    f"(auto принимает только verified)",))
 
     if requested is not None:
         target = _safe_backend(requested, cap.operation)
@@ -648,8 +691,13 @@ def select_backend(
 def select_simulation_engine(
         context: Optional[Union[CapabilityContext, Mapping[str, Any]]] = None,
         **context_fields: Any) -> Backend:
-    """Выбрать движок расчёта: офлайн CLI по умолчанию, живой COM при
-    несохраненных правках или недоступности CLI."""
+    """Выбрать движок расчёта для операции ``simulate``.
+
+    Фактический порядок один: ``simulate`` объявлен COM-only
+    (``Backend.COM_LIVE``), а его живой маршрут до Windows-пробы P12 имеет
+    статус ``unverified``. Офлайн-прогон файла выполняет отдельный
+    инструмент ``run_project_file`` (``cli_headless``), а не этот выборщик.
+    """
     return select_backend("simulate", context, **context_fields)
 
 
@@ -682,6 +730,13 @@ def unsupported_for_cli(
 
 # ─── Отчет возможностей ───────────────────────────────────────────
 
+#: Поля контекста, которые без явного запроса неизвестны и не выдаются за True.
+_UNKNOWN_CONTEXT_FIELDS = (
+    "live", "dirty", "state", "file_changed", "desktop_available",
+    "license_available", "profile_busy", "installation_version",
+)
+
+
 def _context_payload(ctx: CapabilityContext) -> Dict[str, Any]:
     available = [
         backend.value for backend in Backend
@@ -705,14 +760,269 @@ def _context_payload(ctx: CapabilityContext) -> Dict[str, Any]:
     }
 
 
+def _policy_from_mode(mode: Any) -> Tuple[Optional[Any], Optional[str]]:
+    """Получить политику Task 1 по явному режиму или из окружения (пассивно)."""
+    try:
+        from .execution import mode as mode_module
+        if isinstance(mode, str):
+            value = mode.strip().lower()
+            if not value:
+                return None, "пустой режим исполнения"
+            policy = mode_module.parse_policy({
+                mode_module.BACKEND_ENV: value})
+            return policy, None
+        if mode is not None:
+            return mode, None
+        return mode_module.current_policy(), None
+    except Exception as exc:                                   # noqa: BLE001
+        return None, str(exc)
+
+
+def _mode_value(policy: Optional[Any]) -> Optional[str]:
+    if policy is None:
+        return None
+    raw = getattr(policy, "mode", None)
+    value = getattr(raw, "value", raw)
+    return None if value is None else str(value)
+
+
+def _mode_payload(policy: Optional[Any],
+                  error: Optional[str]) -> Dict[str, Any]:
+    if policy is None:
+        return {
+            "mode": None,
+            "source": "error",
+            "describe": "режим исполнения недоступен",
+            "error": error or "режим не определён",
+            "com_allowed": None,
+            "strict": None,
+            "cli_process_allowed": None,
+            "file_allowed": None,
+            "auto_verified_only": True,
+        }
+    return {
+        "mode": _mode_value(policy),
+        "source": str(getattr(policy, "source", "")),
+        "describe": str(policy.describe()),
+        "error": None,
+        "com_allowed": bool(policy.com_allowed),
+        "strict": bool(policy.strict),
+        "cli_process_allowed": bool(policy.cli_process_allowed),
+        "file_allowed": bool(policy.file_allowed),
+        "auto_verified_only": True,
+    }
+
+
+def _derive_context_payload(
+        policy: Optional[Any]
+) -> Tuple[Dict[str, Any], Optional[CapabilityContext]]:
+    """Контекст отчёта без явного запроса: известен только режим Task 1.
+
+    Доступность сред берётся из политики режима; состояние живой сессии,
+    лицензия, рабочий стол и профиль остаются ``None`` (неизвестны), а не
+    выдаются за ``True``. Возвращается также контекст для старого выбора
+    операций (совместимость полей ``operations``).
+    """
+    if policy is not None:
+        base = policy.capability_context()
+        payload: Dict[str, Any] = _context_payload(base)
+        for key in _UNKNOWN_CONTEXT_FIELDS:
+            if key == "installation_version":
+                payload[key] = ""
+            else:
+                payload[key] = None
+        payload["available_backends"] = [
+            backend.value for backend in Backend
+            if base.is_backend_available(backend)]
+        payload["source"] = "policy"
+        payload["unknown_fields"] = list(_UNKNOWN_CONTEXT_FIELDS)
+        payload["mode"] = _mode_value(policy)
+        return payload, base
+    payload = {
+        key: None for key in (
+            "live", "dirty", "state", "file_changed", "com_available",
+            "cli_available", "file_available", "contour_available",
+            "page_script_available", "desktop_available",
+            "license_available", "profile_busy",
+        )
+    }
+    payload["installation_version"] = ""
+    payload["available_backends"] = []
+    payload["source"] = "unknown"
+    payload["unknown_fields"] = list(_UNKNOWN_CONTEXT_FIELDS) + [
+        "com_available", "cli_available", "file_available",
+        "contour_available", "page_script_available",
+    ]
+    payload["mode"] = None
+    return payload, None
+
+
+def _explicit_context_payload(
+        ctx: CapabilityContext, policy: Optional[Any]) -> Dict[str, Any]:
+    payload = _context_payload(ctx)
+    payload["source"] = "explicit"
+    payload["unknown_fields"] = []
+    payload["mode"] = _mode_value(policy)
+    return payload
+
+
+def _context_block_reasons(
+        variant: route_manifest.RouteVariant,
+        context_values: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Причины блокировки маршрута по известным значениям контекста."""
+    reasons: list[str] = []
+    backend = variant.backend
+    if backend == route_manifest.BACKEND_COM:
+        if context_values.get("com_available") is False:
+            reasons.append("com_available=False")
+        if context_values.get("desktop_available") is False:
+            reasons.append("desktop_unavailable")
+    elif backend == route_manifest.BACKEND_CLI:
+        if context_values.get("cli_available") is False:
+            reasons.append("cli_available=False")
+        if context_values.get("desktop_available") is False:
+            reasons.append("desktop_unavailable")
+        if (context_values.get("live") is True
+                and context_values.get("dirty") is True):
+            reasons.append("live+dirty")
+        if context_values.get("profile_busy") is True:
+            reasons.append("profile_busy")
+        if context_values.get("file_changed") is True:
+            reasons.append("file_changed")
+    elif backend == route_manifest.BACKEND_FILE:
+        if context_values.get("file_available") is False:
+            reasons.append("file_available=False")
+    state = context_values.get("state")
+    if "state" in variant.required_contexts and state not in (None, 0):
+        reasons.append(f"state={state}")
+    if ("license" in variant.required_contexts
+            and context_values.get("license_available") is False):
+        reasons.append("license_unavailable")
+    return tuple(reasons)
+
+
+def _unverified_auto_reason(variant: route_manifest.RouteVariant) -> str:
+    return (
+        "режим auto исполняет только verified file/CLI/passive маршруты; "
+        f"{variant.id} имеет статус {variant.status}")
+
+
+def _variant_mode_block(
+        variant: route_manifest.RouteVariant,
+        policy: Optional[Any],
+        mode_error: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Код и причина блокировки режимом (отдельно от статуса unsupported)."""
+    if policy is None:
+        if mode_error:
+            return (
+                "mode_config_error",
+                f"режим исполнения недоступен: {mode_error}")
+        return None, None
+    if variant.backend == route_manifest.BACKEND_COM:
+        info = policy.com_refusal(
+            variant.id,
+            "маршрут требует COM; живая Windows-проба P12 не выполнялась")
+        if info is not None:
+            return info.code, info.reason
+        return None, None
+    if variant.backend == route_manifest.BACKEND_CLI:
+        info = policy.process_refusal(
+            variant.id,
+            "CLI headless; живая Windows-проба P03-P05 не выполнялась")
+        if info is not None:
+            return info.code, info.reason
+        if _mode_value(policy) == "auto" \
+                and variant.status != route_manifest.STATUS_VERIFIED:
+            return ("route_unverified_by_mode",
+                    _unverified_auto_reason(variant))
+        return None, None
+    if _mode_value(policy) == "auto" \
+            and variant.status != route_manifest.STATUS_VERIFIED:
+        return ("route_unverified_by_mode", _unverified_auto_reason(variant))
+    return None, None
+
+
+def _variant_payload(
+        route: route_manifest.ToolRoute,
+        variant: route_manifest.RouteVariant,
+        policy: Optional[Any],
+        mode_error: Optional[str],
+        context_values: Mapping[str, Any]) -> Dict[str, Any]:
+    block_code, block_reason = _variant_mode_block(
+        variant, policy, mode_error)
+    context_blocks = _context_block_reasons(variant, context_values)
+    allowed_by_mode = block_reason is None
+    available_now = (
+        allowed_by_mode
+        and variant.status != route_manifest.STATUS_UNSUPPORTED
+        and not context_blocks
+    )
+    return {
+        "id": variant.id,
+        "tool": route.name,
+        "operation": route.operation,
+        "condition": variant.condition,
+        "backend": variant.backend,
+        "route_kind": variant.route_kind,
+        "status": variant.status,
+        "evidence": variant.evidence,
+        "limitations": list(variant.limitations),
+        "required_contexts": list(variant.required_contexts),
+        "unsupported": variant.status == route_manifest.STATUS_UNSUPPORTED,
+        "blocked_by_mode": block_reason,
+        "blocked_by_mode_code": block_code,
+        "blocked_by_context": list(context_blocks),
+        "allowed_by_mode": allowed_by_mode,
+        "available_now": available_now,
+    }
+
+
+def _tool_payload(
+        route: route_manifest.ToolRoute,
+        variants: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    available = [item["id"] for item in variants if item["available_now"]]
+    blocked = {
+        item["id"]: item["blocked_by_mode"]
+        for item in variants if item["blocked_by_mode"]
+    }
+    return {
+        "name": route.name,
+        "decorator": route.decorator,
+        "handler": route.handler,
+        "operation": route.operation,
+        "effect": route.effect,
+        "read_only": route.read_only,
+        "destructive": route.destructive,
+        "mutates_project": route.mutates_project,
+        "status": route.status,
+        "variants": list(variants),
+        "variant_ids": [item["id"] for item in variants],
+        "available_variants": available,
+        "available_now": bool(available),
+        "blocked_by_mode": blocked,
+    }
+
+
 def _operation_payload(cap: OperationCapability,
-                       ctx: CapabilityContext) -> Dict[str, Any]:
+                       ctx: CapabilityContext,
+                       *,
+                       mode_name: Optional[str] = None,
+                       selection_ctx: Optional[CapabilityContext] = None,
+                       mode_error: Optional[str] = None) -> Dict[str, Any]:
     selected: Optional[str] = None
     selection_error = ""
-    try:
-        selected = select_backend(cap, ctx).value
-    except CapabilityError as exc:
-        selection_error = str(exc)
+    if not cap.implemented or cap.planned:
+        selection_error = (
+            "операция без MCP-обработчика (будущая, не вызываемый инструмент)")
+    elif selection_ctx is None:
+        selection_error = (
+            "режим исполнения недоступен: " + (mode_error or "не определён"))
+    else:
+        try:
+            selected = select_backend(
+                cap, selection_ctx, mode=mode_name).value
+        except CapabilityError as exc:
+            selection_error = str(exc)
     cli_reasons = list(backend_block_reasons(cap, Backend.CLI_HEADLESS, ctx))
     if Backend.CLI_HEADLESS not in cap.backends:
         cli_supported = False
@@ -724,6 +1034,18 @@ def _operation_payload(cap: OperationCapability,
             cli_reasons.append(f"COM-only: {cap.com_only_reason}")
     else:
         cli_supported = not cli_reasons
+    tools = list(cap.mcp_tools)
+    route_statuses = {
+        name: sorted({variant.status for variant in
+                      route_manifest.TOOL_ROUTES[name].variants})
+        for name in tools if name in route_manifest.TOOL_ROUTES
+    }
+    actual_backends = sorted({
+        variant.backend
+        for name in tools if name in route_manifest.TOOL_ROUTES
+        for variant in route_manifest.TOOL_ROUTES[name].variants
+    })
+    planned = bool(cap.planned or not cap.implemented)
     return {
         "operation": cap.operation,
         "backends": [item.value for item in cap.backends],
@@ -741,22 +1063,96 @@ def _operation_payload(cap: OperationCapability,
         "limitations": list(cap.limitations),
         "cli_supported": cli_supported,
         "cli_block_reasons": cli_reasons,
+        "mcp_tools": tools,
+        "implemented": bool(cap.implemented) and not planned,
+        "planned": planned,
+        "status": route_manifest.legacy_operation_status(cap.operation),
+        "route_statuses": route_statuses,
+        "actual_backends": actual_backends,
     }
 
 
 def capabilities_structure(
         context: Optional[Union[CapabilityContext, Mapping[str, Any]]] = None,
+        *,
+        mode: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Структурированный отчет: операции, выбранные среды и причины."""
-    ctx = _coerce_context(context, {})
+    """Структурированный отчет: режим, инструменты, маршруты и операции."""
+    policy, mode_error = _policy_from_mode(mode)
+    mode_name = _mode_value(policy)
+    mode_info = _mode_payload(policy, mode_error)
+    if context is None:
+        context_info, selection_ctx = _derive_context_payload(policy)
+        ctx_for_ops = selection_ctx if selection_ctx is not None \
+            else CapabilityContext()
+    else:
+        ctx_obj = _coerce_context(context, {})
+        context_info = _explicit_context_payload(ctx_obj, policy)
+        selection_ctx = ctx_obj
+        ctx_for_ops = ctx_obj
+
+    routes_payload: Dict[str, Any] = {}
+    tools_payload: Dict[str, Any] = {}
+    for name in sorted(route_manifest.TOOL_ROUTES):
+        route = route_manifest.TOOL_ROUTES[name]
+        variant_payloads: list[Dict[str, Any]] = []
+        for variant in route.variants:
+            payload = _variant_payload(
+                route, variant, policy, mode_error, context_info)
+            routes_payload[variant.id] = payload
+            variant_payloads.append(payload)
+        tools_payload[name] = _tool_payload(route, variant_payloads)
+
     operations = {
-        name: _operation_payload(OPERATIONS[name], ctx)
+        name: _operation_payload(
+            OPERATIONS[name], ctx_for_ops,
+            mode_name=mode_name,
+            selection_ctx=selection_ctx,
+            mode_error=mode_error,
+        )
         for name in sorted(OPERATIONS)
+    }
+    status_counts = {
+        route_manifest.STATUS_VERIFIED: 0,
+        route_manifest.STATUS_UNVERIFIED: 0,
+        route_manifest.STATUS_UNSUPPORTED: 0,
+    }
+    for item in routes_payload.values():
+        status_counts[item["status"]] = status_counts.get(item["status"], 0) + 1
+    decorator_counts: Dict[str, int] = {}
+    effect_counts: Dict[str, int] = {}
+    for route in route_manifest.TOOL_ROUTES.values():
+        decorator_counts[route.decorator] = (
+            decorator_counts.get(route.decorator, 0) + 1)
+        effect_counts[route.effect] = effect_counts.get(route.effect, 0) + 1
+    aliases = {
+        name: list(tools)
+        for name, tools in sorted(route_manifest.LEGACY_OPERATION_TOOLS.items())
     }
     return {
         "schema": REPORT_SCHEMA,
-        "installation_version": ctx.installation_version,
-        "context": _context_payload(ctx),
+        "installation_version": ctx_for_ops.installation_version,
+        "mode": mode_info,
+        "declared": {
+            "operations": sorted(OPERATIONS),
+            "operation_count": len(OPERATIONS),
+            "tool_count": len(route_manifest.TOOL_ROUTES),
+            "aliases": len(aliases),
+        },
+        "summary": {
+            "tools": len(tools_payload),
+            "routes": len(routes_payload),
+            "statuses": status_counts,
+            "decorators": decorator_counts,
+            "effects": effect_counts,
+            "available_now": sum(
+                1 for item in routes_payload.values()
+                if item["available_now"]),
+        },
+        "context": context_info,
+        "tools": tools_payload,
+        "routes": routes_payload,
+        "aliases": aliases,
         "com_only": sorted(
             name for name, cap in OPERATIONS.items() if cap.com_only_reason),
         "cli_operations": sorted(
@@ -769,21 +1165,56 @@ def capabilities_structure(
 
 def _format_report(data: Dict[str, Any]) -> str:
     ctx = data["context"]
+    mode = data.get("mode", {})
+    summary = data.get("summary", {})
     lines = [
         REPORT_SCHEMA,
+        "Режим исполнения: "
+        + (mode.get("describe") or "не определён"),
         f"Установка: {data['installation_version'] or 'не определена'}",
         "Доступные среды: "
-        + (", ".join(ctx["available_backends"]) or "нет"),
+        + (", ".join(ctx.get("available_backends") or []) or "нет"),
         "Состояние: "
-        f"live={ctx['live']}, dirty={ctx['dirty']}, state={ctx['state']}, "
-        f"file_changed={ctx['file_changed']}, "
-        f"desktop_available={ctx['desktop_available']}, "
-        f"license_available={ctx['license_available']}, "
-        f"profile_busy={ctx['profile_busy']}",
+        f"live={ctx.get('live')}, dirty={ctx.get('dirty')}, "
+        f"state={ctx.get('state')}, "
+        f"file_changed={ctx.get('file_changed')}, "
+        f"desktop_available={ctx.get('desktop_available')}, "
+        f"license_available={ctx.get('license_available')}, "
+        f"profile_busy={ctx.get('profile_busy')}",
         f"COM-only: {', '.join(data['com_only']) or 'нет'}",
         f"CLI-операции: {', '.join(data['cli_operations']) or 'нет'}",
-        f"Операции ({len(data['operations'])}):",
     ]
+    if summary:
+        statuses = summary.get("statuses", {})
+        lines.extend([
+            f"Инструменты: {summary.get('tools')}; маршруты: "
+            f"{summary.get('routes')}; verified="
+            f"{statuses.get('verified', 0)}, unverified="
+            f"{statuses.get('unverified', 0)}, unsupported="
+            f"{statuses.get('unsupported', 0)}; доступно сейчас="
+            f"{summary.get('available_now', 0)}",
+            f"tools (инструменты, {summary.get('tools')}):",
+        ])
+        for name, item in data.get("tools", {}).items():
+            lines.append(
+                f"  {name}: {item['decorator']}; {item['handler']}; "
+                f"эффект={item['effect']}; статус={item['status']}; "
+                f"доступно={'да' if item['available_now'] else 'нет'}; "
+                f"маршруты={','.join(item.get('variant_ids', []))}")
+        lines.append(f"routes (маршруты, {len(data.get('routes', {}))}):")
+        for route_id, route in data.get("routes", {}).items():
+            tail = ""
+            if route.get("blocked_by_mode"):
+                tail += f"; blocked_by_mode={route['blocked_by_mode']}"
+            if route.get("blocked_by_context"):
+                tail += ("; blocked_by_context="
+                         + ", ".join(route["blocked_by_context"]))
+            lines.append(
+                f"  {route_id}: backend={route['backend']}; "
+                f"kind={route['route_kind']}; статус={route['status']}; "
+                f"доступно={'да' if route['available_now'] else 'нет'}"
+                f"{tail}")
+    lines.append(f"operations (операции, {len(data['operations'])}):")
     for name, item in data["operations"].items():
         selected = item["selected_backend"] or "нет"
         flags: list[str] = []
@@ -803,20 +1234,30 @@ def _format_report(data: Dict[str, Any]) -> str:
             flags.append(f"budget={item['script_budget_chars']}")
         if item["com_only_reason"]:
             flags.append(f"COM-only={item['com_only_reason']}")
+        if item.get("planned"):
+            flags.append("planned")
         flags_text = (" [" + ", ".join(flags) + "]") if flags else ""
         line = (
             f"  {name}: backends={','.join(item['backends'])}; "
             f"выбран={selected}; cli={'да' if item['cli_supported'] else 'нет'}"
+            f"; статус={item.get('status', '')}"
+            f"; tools={','.join(item.get('mcp_tools', [])) or 'нет'}"
             f"{flags_text}"
         )
         lines.append(line)
+        if item["selection_error"]:
+            lines.append("    выбор: " + item["selection_error"])
         if not item["cli_supported"] and item["cli_block_reasons"]:
             lines.append(
                 "    CLI запрещен: " + "; ".join(item["cli_block_reasons"]))
-        if item["selection_error"]:
-            lines.append("    выбор: " + item["selection_error"])
         for limitation in item["limitations"]:
             lines.append("    ограничение: " + limitation)
+    aliases = data.get("aliases", {})
+    if aliases:
+        lines.append(f"aliases (алиасы операций, {len(aliases)}):")
+        for name, tools in aliases.items():
+            lines.append(
+                f"  {name}: {', '.join(tools) or 'нет MCP-обработчика'}")
     return "\n".join(lines)
 
 
@@ -825,6 +1266,7 @@ def capabilities_report(
         *,
         as_dict: bool = False,
         format: Optional[str] = None,
+        mode: Optional[Any] = None,
 ) -> Union[str, Dict[str, Any]]:
     """Отчет о возможностях: текст по умолчанию, словарь или JSON.
 
@@ -832,13 +1274,15 @@ def capabilities_report(
         context: состояние сессии и доступных сред.
         as_dict: вернуть структуру словарем вместо текста.
         format: `"text"`, `"dict"`/`"structure"` или `"json"`.
+        mode: режим исполнения Task 1 (строка или политика) для честной
+            блокировки маршрутов; без него читается текущий режим окружения.
     """
-    data = capabilities_structure(context)
-    mode = (format or "").strip().lower()
-    if as_dict or mode in ("dict", "structure", "object"):
+    data = capabilities_structure(context, mode=mode)
+    mode_format = (format or "").strip().lower()
+    if as_dict or mode_format in ("dict", "structure", "object"):
         return data
-    if mode == "json":
+    if mode_format == "json":
         return json.dumps(data, ensure_ascii=False, indent=2)
-    if mode and mode != "text":
+    if mode_format and mode_format != "text":
         raise CapabilityError(f"неизвестный формат отчета: {format!r}")
     return _format_report(data)

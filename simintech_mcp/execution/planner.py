@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, FrozenSet, Mapping, Optional, Sequence, Tuple
 
+from .. import route_manifest
+
 
 class RouteKind(str, Enum):
     """Маршрут инструмента."""
@@ -30,6 +32,10 @@ class RoutePlan:
     kind: RouteKind
     variant: str = ""
     reason: str = ""
+    #: Идентификатор, статус и среда варианта из route_manifest.
+    route_id: str = ""
+    status: str = ""
+    backend: str = ""
 
 
 #: Локальные файловые операции и чистые вычисления (plain_tool).
@@ -93,7 +99,6 @@ COM_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "inject_submodel_script",
     "insert_signals",
     "inspect_model",
-    "inspect_submodel",
     "layout_place",
     "list_annotations",
     "list_blocks",
@@ -129,7 +134,7 @@ COM_ONLY_TOOLS: FrozenSet[str] = frozenset({
 })
 
 #: Инструменты с файловым и COM-вариантом: безопасный вариант зависит от args.
-VARIANT_TOOLS: FrozenSet[str] = frozenset({"load_model"})
+VARIANT_TOOLS: FrozenSet[str] = frozenset({"load_model", "inspect_submodel"})
 
 
 def all_tool_names() -> FrozenSet[str]:
@@ -149,34 +154,95 @@ def _path_argument(args: Sequence[Any],
     return value if isinstance(value, str) else None
 
 
+_BACKEND_KINDS = {
+    route_manifest.BACKEND_FILE: RouteKind.FILE,
+    route_manifest.BACKEND_PASSIVE: RouteKind.PASSIVE,
+    route_manifest.BACKEND_CLI: RouteKind.CLI,
+    route_manifest.BACKEND_COM: RouteKind.COM,
+}
+
+
+def _with_manifest(plan: RoutePlan, tool: str, args: Sequence[Any],
+                   kwargs: Mapping[str, Any]) -> RoutePlan:
+    """Дополнить план идентификатором, статусом и средой из реестра."""
+    variant = route_manifest.resolve_variant(tool, args, kwargs)
+    if variant is None:
+        return plan
+    return RoutePlan(
+        tool=plan.tool,
+        kind=plan.kind,
+        variant=plan.variant,
+        reason=plan.reason,
+        route_id=variant.id,
+        status=variant.status,
+        backend=variant.backend,
+    )
+
+
 def plan_tool(tool: str, args: Sequence[Any] = (),
               kwargs: Optional[Mapping[str, Any]] = None
               ) -> Optional[RoutePlan]:
     """Вернуть маршрут инструмента или ``None`` для неизвестного имени."""
     options: Mapping[str, Any] = kwargs or {}
     if tool in FILE_LOCAL_TOOLS:
-        return RoutePlan(tool=tool, kind=RouteKind.FILE, variant="local")
+        return _with_manifest(
+            RoutePlan(tool=tool, kind=RouteKind.FILE, variant="local"),
+            tool, args, options)
     if tool in CLI_PROCESS_TOOLS:
-        return RoutePlan(tool=tool, kind=RouteKind.CLI, variant="cli_process")
+        return _with_manifest(
+            RoutePlan(tool=tool, kind=RouteKind.CLI, variant="cli_process"),
+            tool, args, options)
     if tool == "status":
-        return RoutePlan(tool=tool, kind=RouteKind.PASSIVE,
-                         variant="passive_status")
+        return _with_manifest(
+            RoutePlan(tool=tool, kind=RouteKind.PASSIVE,
+                      variant="passive_status"),
+            tool, args, options)
     if tool == "doctor":
-        return RoutePlan(tool=tool, kind=RouteKind.PASSIVE,
-                         variant="passive_doctor")
+        # Оба варианта doctor проходят как пассивный вход: активная проба
+        # сама проверяет политику и в строгом режиме даёт [BLOCKED] com без
+        # подключения; статус варианта при этом остаётся честным.
+        return _with_manifest(
+            RoutePlan(tool=tool, kind=RouteKind.PASSIVE,
+                      variant="passive_doctor"),
+            tool, args, options)
     if tool == "load_model":
         path = _path_argument(args, options)
         if path and path.strip():
-            return RoutePlan(tool=tool, kind=RouteKind.FILE,
-                             variant="file_snapshot")
+            return _with_manifest(
+                RoutePlan(tool=tool, kind=RouteKind.FILE,
+                          variant="file_snapshot"),
+                tool, args, options)
+        return _with_manifest(
+            RoutePlan(
+                tool=tool,
+                kind=RouteKind.COM,
+                variant="live_project",
+                reason="пустой path требует текущий проект через COM",
+            ),
+            tool, args, options)
+    if tool == "inspect_submodel":
+        variant = route_manifest.resolve_variant(tool, args, options)
+        if variant is None:
+            return None
+        kind = _BACKEND_KINDS.get(variant.backend, RouteKind.COM)
+        reason = ""
+        if variant.backend == route_manifest.BACKEND_FILE:
+            reason = "встроенная субмодель снимка или файл .xprt/.xml без COM"
+        elif variant.status == route_manifest.STATUS_UNVERIFIED:
+            reason = f"вариант {variant.id} не подтверждён (unverified)"
         return RoutePlan(
             tool=tool,
-            kind=RouteKind.COM,
-            variant="live_project",
-            reason="пустой path требует текущий проект через COM",
+            kind=kind,
+            variant=variant.id.split(":", 1)[-1],
+            reason=reason,
+            route_id=variant.id,
+            status=variant.status,
+            backend=variant.backend,
         )
     if tool in COM_ONLY_TOOLS:
-        return RoutePlan(tool=tool, kind=RouteKind.COM, variant="com_live")
+        return _with_manifest(
+            RoutePlan(tool=tool, kind=RouteKind.COM, variant="com_live"),
+            tool, args, options)
     return None
 
 

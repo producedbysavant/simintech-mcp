@@ -159,7 +159,7 @@ class ExecutionPolicy:
     def describe(self) -> str:
         """Краткое человекочитаемое описание режима и разрешённых маршрутов."""
         if self.mode is ExecutionMode.AUTO:
-            routes = ("только доказанные файловые, CLI и пассивные маршруты; "
+            routes = ("только verified файловые, CLI и пассивные маршруты; "
                       "COM запрещён")
         elif self.mode is ExecutionMode.CLI:
             routes = "файлы и CLI headless; COM запрещён"
@@ -180,9 +180,10 @@ class ExecutionPolicy:
                     "вычисления. Для CLI задайте SIMINTECH_MCP_BACKEND=cli "
                     "или auto, для живого COM: SIMINTECH_MCP_BACKEND=com.")
         elif self.mode is ExecutionMode.AUTO:
-            hint = ("Режим auto разрешает только доказанные файловые, CLI и "
+            hint = ("Режим auto разрешает только verified файловые, CLI и "
                     "пассивные маршруты. Для живого COM задайте "
-                    "SIMINTECH_MCP_BACKEND=com.")
+                    "SIMINTECH_MCP_BACKEND=com, для явного CLI: "
+                    "SIMINTECH_MCP_BACKEND=cli.")
         else:
             hint = ("Доступны файловые операции, CLI-инструменты (headless) и "
                     "пассивная диагностика. Для живого COM задайте "
