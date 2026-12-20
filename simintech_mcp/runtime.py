@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, cast
 
 from fastmcp.exceptions import ToolError
 
+from . import execution
+
 
 # ─── Поток для COM ────────────────────────────────────────────────
 
@@ -62,6 +64,30 @@ def _release_session_on_com_thread() -> None:
         pass
 
 
+def _com_session_active() -> bool:
+    """Есть ли живая COM-сессия или взятый замок, требующие освобождения.
+
+    Пассивный выход не трогает COM-пул: если сессия и замок не создавались
+    (строгий режим, только файловые и пассивные инструменты), задание в
+    `_COM_EXECUTOR` не отправляется.
+    """
+    try:
+        from . import session as _session
+        if (_session.current_client() is not None
+                or _session.current_project() is not None
+                or _session.current_pack() is not None):
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    try:
+        from . import com_mutex
+        if com_mutex.is_held():
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    return False
+
+
 def shutdown_server() -> None:
     """Освободить замок и завершить процесс после закрытия транспорта.
 
@@ -69,21 +95,24 @@ def shutdown_server() -> None:
     клиента оставляло осиротевший сервер, и его мьютекс запирал следующий
     (замер 02.12.2026: семь серверов, замок держал старый PID).
 
-    Замок пытается отпустить владеющий поток, но не дольше
+    Если COM-сессия и замок не использовались, задание в COM-пул не
+    отправляется: пассивный выход завершает процесс без COM. При живой
+    сессии замок пытается отпустить владеющий поток, но не дольше
     `SHUTDOWN_TIMEOUT`. Если поток занят зависшим COM-вызовом, отпустить
     мьютекс из другого потока нельзя; тогда процесс завершается, и мьютекс
     освобождает система.
     """
     future: Optional["Future[Any]"] = None
-    try:
-        future = _COM_EXECUTOR.submit(_release_session_on_com_thread)
-    except RuntimeError:
-        future = None
-    if future is not None:
+    if _com_session_active():
         try:
-            future.result(timeout=SHUTDOWN_TIMEOUT)
-        except Exception:                                  # noqa: BLE001
-            pass
+            future = _COM_EXECUTOR.submit(_release_session_on_com_thread)
+        except RuntimeError:
+            future = None
+        if future is not None:
+            try:
+                future.result(timeout=SHUTDOWN_TIMEOUT)
+            except Exception:                              # noqa: BLE001
+                pass
     _COM_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _exit_process(0)
 
@@ -502,9 +531,12 @@ def _instrumented(fn: Callable[..., Any],
                       args=_log_args(fn, args, kwargs), error=str(exc)[:300])
             if timed:
                 message = strip_timing(str(exc))
-                raise ToolError(
-                    _append_timing(message, started_wall, elapsed_ms)
-                ) from exc
+                timed_message = _append_timing(
+                    message, started_wall, elapsed_ms)
+                if isinstance(exc, execution.PolicyRefusal):
+                    raise execution.PolicyRefusal(
+                        exc.info, message=timed_message) from exc
+                raise ToolError(timed_message) from exc
             raise
         elapsed_ms = int(round((time.monotonic() - started) * 1000))
         log_event("tool", tool=fn.__name__, ok=True,
@@ -571,6 +603,16 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
                                  preflight=preflight)
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        plan = execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.COM)
+        if plan.kind is execution.RouteKind.PASSIVE:
+            # Пассивный маршрут (status) не входит в COM-пул и не требует
+            # executor даже в режиме com: подключение не выполняется.
+            result = _call_guarded(fn, args, kwargs)
+            if mutates_project:
+                result = _append_mutation_note(result)
+            return result
         refusal = _stuck_gate(fn.__name__, rescue=rescue)
         if refusal is None:
             refusal = _degraded_gate(rescue=rescue)
@@ -623,6 +665,9 @@ def plain_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
     этом общий: иначе MCP не выставил бы `isError`.
     """
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.FILE)
         return _call_guarded(fn, args, kwargs)
 
     wrapper = _instrumented(fn, invoke)
@@ -647,6 +692,9 @@ def workflow_tool(fn: Callable[..., Any] | None = None, *,
                                  timed=timed)
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.COM)
         result = _call_guarded(fn, args, kwargs)
         if mutates_project:
             result = _append_mutation_note(result)

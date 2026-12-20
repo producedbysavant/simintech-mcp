@@ -13,7 +13,7 @@ from typing import Optional
 from fastmcp.exceptions import ToolError
 from simintech_api import Project
 
-from .. import runtime, session
+from .. import com_mutex, execution, runtime, session
 from ..app import mcp
 
 from .project_save import (
@@ -78,29 +78,48 @@ __all__ = [
 @mcp.tool(title="Статус подключения к SimInTech", annotations={"readOnlyHint": True})
 @runtime.com_threaded
 def status() -> str:
-    """Проверить доступность COM-сервера SimInTech (Windows).
+    """Пассивно показать режим исполнения и состояние известной сессии.
 
-    Ответ называет и владение сессией: подключение принимается только к
-    собственному процессу (`simintech-code` v0.11.0), и `ownership=owned`
-    это подтверждает. Чужой (EXTERNAL) или неподтверждённый (UNKNOWN)
-    экземпляр — отказ с объяснением (гейт владения в `session`), а не работа
-    в чужой сессии.
+    Инструмент не создаёт `COMClient`, не подключается и не поднимает
+    `mmain.exe`: он называет режим исполнения, платформу и состояние уже
+    открытой сессии или проекта, если они есть. Для активной проверки COM
+    служит `doctor(connect=True)` в режиме, разрешающем COM.
     """
+    policy = execution.current_policy()
+    state = execution.session_snapshot()
+    lines = [
+        f"Режим исполнения: {policy.describe()}",
+        f"Платформа: {sys.platform}",
+    ]
     if sys.platform != "win32":
-        return "COM SimInTech доступен только на Windows"
-    try:
-        c = session.ensure_client()
-        pid = c.get_process_id()
-        return (f"SimInTech подключён (PID={pid}, "
-                f"ownership={c.ownership.value})")
-    except ToolError:
-        # Отказ сессии (например, чужой экземпляр) уходит как есть: префикс
-        # «недоступен» исказил бы причину.
-        raise
-    except Exception as exc:
-        # Отказ, а не текст: клиент, доверяющий `isError`, иначе увидел бы
-        # «успех» там, где подключиться не удалось.
-        raise ToolError(f"SimInTech недоступен: {exc}") from exc
+        lines.append("COM SimInTech доступен только на Windows")
+    if state["has_client"]:
+        lines.append(
+            f"Активная сессия: COM-клиент открыт (PID={state['client_pid']}, "
+            f"ownership={state['ownership']}, "
+            f"connected={state['connected']}); состояние прочитано пассивно, "
+            "COM не опрашивался")
+    elif state["has_project"] or state["has_pack"]:
+        lines.append(
+            "Активная сессия: в состоянии сессии есть проект или пакет, "
+            "но COM-клиент не открыт")
+    else:
+        lines.append(
+            "Активной сессии нет: COM-клиент не создан, подключение не "
+            "выполнялось")
+    if state["has_project"]:
+        lines.append(
+            f"Проект: {state['project_label'] or 'открыт'}"
+            + (f"; файл: {state['opened_from']}"
+               if state["opened_from"] else "")
+            + ("; есть несохранённые правки" if state["unsaved"] else ""))
+    if state["has_pack"]:
+        lines.append(f"Пакет: {state['pack_label'] or 'открыт'}")
+    if state["degraded"]:
+        lines.append(f"COM-сессия небезопасна: {state['degraded']}")
+    if state["lock_held"]:
+        lines.append("Замок COM-сессии удерживается этим процессом")
+    return "\n".join(lines)
 
 
 @mcp.tool(
@@ -149,6 +168,11 @@ def disconnect() -> str:
     session.clear_com_degraded()
     if (session.current_client() is None and session.current_project() is None
             and session.current_pack() is None):
+        if com_mutex.is_held():
+            return ("Без изменений: соединения не было - сбрасывать нечего. "
+                    "Замок COM-сессии остаётся за этим процессом: очистка "
+                    "ранее не подтверждена, новый запуск заблокирован до "
+                    "завершения своего процесса по PID.")
         return "Без изменений: соединения не было — сбрасывать нечего"
     project = session.current_project()
     label = session.project_label()
@@ -193,13 +217,18 @@ def disconnect() -> str:
             closed.append(f"проект {label} — участие в пакете не подтверждено "
                           f"(состав не читался)")
     client = session.current_client()
+    lock_kept = False
     if client is not None:
         pid = client.session_pid
-        session.clear_client()
+        # Состояние сессии сбрасывается до shutdown, но замок остаётся до
+        # подтверждённого выхода процесса: отпустить его раньше - значит
+        # впустить соседний клиент рядом с ещё живым своим mmain.exe.
+        session.clear_client(release_lock=False)
         # Не просто disconnect: отпускание последней COM-ссылки завершает
         # сервер лишь иногда (замеры 02.10.2026 — чаще процесс остаётся
         # жить), поэтому сессия закрывается управляемо — точечное завершение
         # своего процесса (shutdown из simintech-code 0.14.0).
+        confirmed = False
         try:
             outcome = client.shutdown()
         except Exception as exc:                              # noqa: BLE001
@@ -214,13 +243,32 @@ def disconnect() -> str:
             # дублировало проверку библиотеки (ревью code#54).
             if pid and outcome:
                 closed.append(f"процесс mmain.exe (PID {pid}) завершён")
+                confirmed = True
             elif pid:
                 failed += (f" ВНИМАНИЕ: процесс mmain.exe (PID {pid}) "
                            f"после shutdown всё ещё жив — завершить не "
                            f"удалось; он мог остаться работать.")
+            else:
+                # Собственного процесса нет (параметр pid не назван):
+                # очистка подтверждена отсутствием процесса.
+                confirmed = True
+        if confirmed:
+            release_outcome = session.release_com_lock()
+            if release_outcome in ("not-owner", "release-failed"):
+                failed += (f" ВНИМАНИЕ: замок COM-сессии не отпущен "
+                           f"({release_outcome}): состояние сброшено, "
+                           f"замок остаётся за процессом; повторите "
+                           f"disconnect из владеющего потока или завершите "
+                           f"процесс.")
+        else:
+            lock_kept = True
     summary = ", ".join(closed)
     done = (f"Сессия завершена: {summary}, соединение разорвано"
             if summary else "Сессия завершена: соединение разорвано")
+    if lock_kept:
+        failed += (" Замок COM-сессии оставлен за процессом: очистка "
+                   "mmain.exe не подтверждена (fail-closed), новый запуск "
+                   "заблокирован до завершения процесса по PID.")
     return done + failed
 
 

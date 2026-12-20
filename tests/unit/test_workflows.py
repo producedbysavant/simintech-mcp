@@ -11,7 +11,7 @@ from simintech_mcp import session
 from simintech_mcp.specs import BlockSpec, ModelSpec, WireSpec
 from simintech_mcp.tools import workflows
 
-from _support import timing, write_diagnostics
+from _support import _OwnedClientStub, timing, write_diagnostics
 
 
 def _patch(monkeypatch, calls, name, result):
@@ -312,8 +312,8 @@ def test_format_model_rejects_hires_with_zoom():
 
 def _doctor_environment(monkeypatch, tmp_path):
     """Окружение doctor без COM: строки com, каталогов и проекта заданы."""
-    monkeypatch.setattr(workflows, "project_status",
-                        lambda: "SimInTech подключён (PID=1, ownership=owned)")
+    monkeypatch.setattr(workflows.session, "ensure_client",
+                        lambda: _OwnedClientStub(pid=1))
     monkeypatch.setattr(workflows.sandbox, "safe_output_root",
                         lambda: str(tmp_path))
     monkeypatch.setattr(workflows.skills, "skills_root",
@@ -327,7 +327,7 @@ def _doctor_environment(monkeypatch, tmp_path):
 def test_doctor_reports_ok(monkeypatch, tmp_path):
     _doctor_environment(monkeypatch, tmp_path)
 
-    text = workflows.doctor()
+    text = workflows.doctor(connect=True)
 
     assert "[OK] com" in text
     assert "[OK] output_dir" in text

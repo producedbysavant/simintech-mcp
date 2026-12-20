@@ -32,6 +32,7 @@ from simintech_api import (
 )
 
 from . import com_mutex
+from .execution import require_com
 
 
 # ─── Состояние сессии ─────────────────────────────────────────────
@@ -217,22 +218,28 @@ def current_client() -> Optional[COMClient]:
     return _client
 
 
-def clear_client() -> None:
+def clear_client(*, release_lock: bool = True) -> None:
     """Забыть клиента сессии, не завершая его.
 
     `disconnect` вызывает это **до** `shutdown`: состояние сессии не должно
     зависеть от того, ответил ли COM, а завершение процесса — забота
     вызывающего (`client.shutdown()`), а не сброса состояния.
 
-    Замок COM-сессии отпускается здесь же: клиент забыт, и держать общий
-    замок дальше нельзя (иначе раннер ждал бы освобождения уже пустой
-    сессии). Живой случай 20.11.2026: `disconnect` шёл этим путём, а
-    `_drop_dead_session` не звался, и файл владельца оставался на диске.
+    Замок COM-сессии по умолчанию отпускается здесь же. `disconnect` передаёт
+    `release_lock=False` и отпускает замок отдельно после подтверждённого
+    выхода процесса (или отсутствия собственного процесса): если очистка не
+    доказана, замок остаётся с диагностикой (fail-closed).
     """
     global _client
     _client = None
     bump_generation()
-    com_mutex.release()
+    if release_lock:
+        com_mutex.release()
+
+
+def release_com_lock() -> str:
+    """Отпустить замок COM-сессии и вернуть исход `com_mutex.release`."""
+    return com_mutex.release()
 
 
 def _client_is_alive(client: COMClient) -> bool:
@@ -298,6 +305,7 @@ def ensure_client() -> COMClient:
     переключают страницы, и работать в чужой сессии нельзя.
     """
     global _client
+    require_com("ensure_client", "создание COM-клиента запрещено политикой")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
     if _client is None:
@@ -377,6 +385,7 @@ def ensure_project() -> Project:
     столько же, сколько проект. Отказ называет причину и рецепт, а не
     «Нет открытого проекта»: клиент иначе решил бы, что проект не создавали.
     """
+    require_com("ensure_project", "доступ к текущему проекту требует COM")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
         raise ToolError(
@@ -763,6 +772,7 @@ def ensure_pack() -> Pack:
     отказ называет это, а не только «пакета нет»: клиент иначе решил бы, что
     пакет не открывали.
     """
+    require_com("ensure_pack", "доступ к текущему пакету требует COM")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
         raise ToolError(

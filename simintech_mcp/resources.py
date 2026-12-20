@@ -15,7 +15,7 @@ from simintech_api import language as language_api
 from simintech_api.constants import SUPPORTED_COM_BLOCK_CLASSES
 from simintech_api.model_ir import ModelQueryError, load_default_contracts
 
-from . import capabilities, catalog, sandbox, skills
+from . import capabilities, catalog, execution, sandbox, skills
 from .app import mcp
 from .rules import NPORT_BLOCK_WIDTH, PORT_MARGIN, PORT_ROW_HEIGHT
 from .tools import blocks as blocks_tools
@@ -50,37 +50,54 @@ def _catalog_order(classes: List[str]) -> List[str]:
 def resource_capabilities() -> str:
     """Возможности сред исполнения: COM, CLI, скрипты, файлы.
 
-    Отвечает на вопрос, каким механизмом доступна операция и почему COM
-    остается обязательным для живого проекта, `TDataDescriptor` и пошагового
-    контроля. Тот же текст используется инструментами выбора механизма.
+    Пассивный отчёт: не запускает проб и не поднимает SimInTech. Доступность
+    сред учитывает режим исполнения из окружения.
     """
     try:
-        report = capabilities.capabilities_report()
-        return report if isinstance(report, str) else str(report)
+        policy = execution.current_policy()
+        context = policy.capability_context()
+        report = capabilities.capabilities_report(context)
+        text = report if isinstance(report, str) else str(report)
+        return f"Режим исполнения: {policy.describe()}\n{text}"
     except Exception as exc:                                  # noqa: BLE001
         return f"ERROR: отчет о возможностях недоступен: {exc}"
 
 
 @mcp.resource("simintech://status")
 def resource_status() -> str:
-    """Статус COM-сервера SimInTech (аналог инструмента status).
+    """Пассивный статус: режим, платформа и известная открытая сессия.
 
-    Инструмент при недоступном COM отказывает (это и есть отказ), а ресурс —
-    только читаемое представление, поэтому причину возвращает текстом:
-    исключение при чтении ресурса клиенту ничего не объясняет.
+    Ресурс не место для исключений: причину отказа отдаёт текстом, не
+    пытаясь подключиться к COM.
     """
     try:
         return project_tools.status()
     except ToolError as exc:
-        return f"SimInTech недоступен: {exc}"
+        return f"Статус недоступен: {exc}"
+    except Exception as exc:                                  # noqa: BLE001
+        return f"Статус недоступен: {exc}"
 
 
 @mcp.resource("simintech://project/blocks")
 def resource_project_blocks() -> str:
-    """Список блоков текущего проекта (read-only представление)."""
+    """Список блоков текущего проекта (read-only представление).
+
+    В строгом режиме COM запрещён: ресурс не инициирует подключение и
+    возвращает мотивированный текст отказа с файловой альтернативой.
+    """
     try:
+        policy = execution.current_policy()
+        if not policy.com_allowed:
+            info = policy.com_refusal("simintech://project/blocks")
+            reason = info.reason if info is not None else "COM запрещён"
+            hint = f"\n{info.hint}" if info is not None else ""
+            return (f"Список блоков живого проекта недоступен: {reason}"
+                    f"{hint}\nФайловая альтернатива: load_model(path=...) и "
+                    f"get_model_manifest.")
         return blocks_tools.list_blocks()
-    except Exception as exc:
+    except ToolError as exc:
+        return f"ERROR: {exc}"
+    except Exception as exc:                                  # noqa: BLE001
         return f"ERROR: {exc}"
 
 

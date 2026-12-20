@@ -18,7 +18,16 @@ from typing import Dict, List, Literal, Optional
 from fastmcp.exceptions import ToolError
 from simintech_api.utils.processes import get_mmain_pids
 
-from .. import __version__, runtime, sandbox, session, skills, surface
+from .. import (
+    __version__,
+    cli_engine,
+    execution,
+    runtime,
+    sandbox,
+    session,
+    skills,
+    surface,
+)
 from ..app import mcp
 from ..solver_diagnostics import accepted_stall_note, read_diagnostics_result
 from ..specs import ModelSpec, WireSpec, render_model_text
@@ -29,7 +38,6 @@ from .fits import fit_port_blocks
 from .layout import fit_view, layout_place
 from .model_text import import_model_text
 from .project import create_project, set_calc_time
-from .project import status as project_status
 from .screenshot import save_screenshot
 from .simulation import get_time, run, step
 from .wires import check_wire_endpoints, connect, list_wires
@@ -137,6 +145,16 @@ def _api_version() -> str:
         return "unknown"
 
 
+def _active_com_status() -> str:
+    """Активная проверка COM: создать клиента и получить PID процесса."""
+    client = session.ensure_client()
+    pid = client.get_process_id()
+    ownership = getattr(
+        getattr(client, "ownership", None), "value",
+        getattr(client, "ownership", None))
+    return f"SimInTech подключён (PID={pid}, ownership={ownership})"
+
+
 @mcp.tool(
     title="Диагностика",
     annotations={
@@ -146,8 +164,20 @@ def _api_version() -> str:
     },
 )
 @runtime.workflow_tool
-def doctor(connect: bool = True) -> str:
-    """Проверить окружение SimInTech и назвать следующие шаги.
+def doctor(connect: bool = False) -> str:
+    """Пассивно проверить окружение SimInTech и назвать следующие шаги.
+
+    По умолчанию (`connect=False`) диагностика пассивна: не создаёт
+    `COMClient`, не подключается и не поднимает `mmain.exe`. Показаны режим
+    исполнения, путь установки без запуска (или «не проверено»), пропущенная
+    или заблокированная проверка `com`, каталоги результатов и скиллов,
+    лицензия со статусом «не проверена», состояние известной живой сессии и
+    последняя активная проба, если она была.
+
+    `connect=True` в режиме, запрещающем COM (`cli`, `file`, `auto`,
+    `SIMINTECH_MCP_NO_COM=1`), политику не обходит: строка `com` получает
+    `BLOCKED`, подключение не выполняется. В режиме `com` активная проверка
+    сохранена.
 
     Кроме версий и каталогов называет две вещи, из-за которых проект в
     памяти может отстать от диска:
@@ -163,36 +193,66 @@ def doctor(connect: bool = True) -> str:
     `close_project` + `open_project`), а до перечитывания не сохранять
     его из MCP.
 
-    `connect=False` не подключается и не поднимает `mmain`: проверка
-    окружения без побочного запуска процесса (для CLI-сценариев и
-    headless-проверок). Строка `com` тогда называется пропущенной, а не
-    проваленной.
-
     Args:
-        connect: False - не подключаться к COM и не поднимать `mmain`;
-            проверка окружения без побочного запуска процесса.
+        connect: True - выполнить активную проверку COM (только в режиме,
+            разрешающем COM); False по умолчанию - пассивная диагностика
+            без подключения и запуска `mmain.exe`.
     """
     rows: List[tuple[str, str, str]] = []
 
     def add(name: str, state: str, detail: str) -> None:
         rows.append((name, state, detail))
 
+    policy = execution.current_policy()
+    add("mode", "OK", policy.describe())
     add("python", "OK" if sys.version_info >= (3, 11) else "FAIL",
         platform.python_version())
     add("platform", "OK" if sys.platform == "win32" else "FAIL",
         sys.platform)
 
-    if connect:
-        try:
-            status = project_status()
-            add("com", "OK" if "подключён" in status.lower() else "FAIL",
-                status)
-        except ToolError as exc:
-            add("com", "FAIL", str(exc))
+    try:
+        mmain_path = cli_engine.find_mmain()
+    except Exception:                                         # noqa: BLE001
+        add("installation", "WARN",
+            "не проверено: mmain.exe не найден без запуска"
+            "; версия сборки не проверена")
     else:
-        add("com", "WARN",
-            "проверка подключения пропущена (connect=False): mmain не "
-            "поднимался")
+        add("installation", "OK",
+            f"mmain: {mmain_path}; версия сборки не проверена "
+            f"(запуск не выполнялся)")
+
+    if not connect:
+        detail = ("проверка подключения пропущена (connect=False): mmain не "
+                  "поднимался")
+        if not policy.com_allowed:
+            detail += (f"; режим «{policy.mode.value}» запрещает COM")
+        add("com", "WARN", detail)
+    elif not policy.com_allowed:
+        info = policy.com_refusal("doctor")
+        reason = info.reason if info is not None else "COM запрещён"
+        execution.record_probe("doctor.com", False,
+                               f"заблокировано: {reason}",
+                               mode=policy.mode.value)
+        add("com", "BLOCKED",
+            f"активная проверка заблокирована: {reason}. Подключение не "
+            "выполнялось, mmain не поднимался.")
+    else:
+        try:
+            status_text = _active_com_status()
+        except ToolError as exc:
+            execution.record_probe("doctor.com", False, str(exc),
+                                   mode=policy.mode.value)
+            add("com", "FAIL", str(exc))
+        except Exception as exc:                              # noqa: BLE001
+            execution.record_probe("doctor.com", False,
+                                   f"{type(exc).__name__}: {exc}",
+                                   mode=policy.mode.value)
+            add("com", "FAIL", f"{type(exc).__name__}: {exc}")
+        else:
+            execution.record_probe("doctor.com", True, status_text,
+                                   mode=policy.mode.value)
+            add("com", "OK" if "подключён" in status_text.lower() else "FAIL",
+                status_text)
 
     client = session.current_client()
     if client is not None:
@@ -210,7 +270,7 @@ def doctor(connect: bool = True) -> str:
             add("job", "WARN",
                 "job-объект не назначен: уборка mmain после аварии клиента "
                 "не гарантирована")
-    if client is not None and sys.platform == "win32":
+    if client is not None and sys.platform == "win32" and policy.com_allowed:
         own = client.session_pid
         try:
             pids = get_mmain_pids()
@@ -242,6 +302,23 @@ def doctor(connect: bool = True) -> str:
     add("skills_dir", "OK" if skills_root else "WARN",
         skills_root or f"не найден; задайте {skills.SKILLS_DIR_ENV}")
 
+    add("license", "WARN",
+        "лицензия не проверена: без запуска SimInTech")
+
+    if client is not None:
+        pid = getattr(client, "session_pid", None)
+        ownership = getattr(
+            getattr(client, "ownership", None), "value",
+            getattr(client, "ownership", None))
+        add("profile", "OK",
+            f"живая сессия есть: PID={pid}, ownership={ownership}, "
+            f"connected={getattr(client, 'connected', None)}; опрошено "
+            f"пассивно")
+    else:
+        add("profile", "WARN",
+            "активной живой сессии нет; профиль не проверялся без запуска "
+            "SimInTech")
+
     project = session.current_project()
     add("project", "OK" if project is not None else "WARN",
         "проект открыт" if project is not None else "проекта нет")
@@ -266,6 +343,11 @@ def doctor(connect: bool = True) -> str:
     add("pack", "OK" if pack is not None else "WARN",
         "пакет открыт" if pack is not None else "пакета нет")
 
+    probe = execution.last_probe()
+    if probe is not None:
+        add("last_probe", "OK" if probe.ok else "WARN",
+            f"{probe.operation} ({probe.mode}) в {probe.at}: {probe.detail}")
+
     add("fastmcp", "OK", _package_version("fastmcp"))
     add("simintech_api", "OK", _api_version())
     add("simintech_mcp", "OK", __version__)
@@ -273,6 +355,7 @@ def doctor(connect: bool = True) -> str:
 
     failed = [row[0] for row in rows if row[1] == "FAIL"]
     warned = [row[0] for row in rows if row[1] == "WARN"]
+    blocked = [row[0] for row in rows if row[1] == "BLOCKED"]
     lines = ["Диагностика simintech-mcp:", ""]
     for name, state, detail in rows:
         lines.append(f"  [{state}] {name}: {detail}")
@@ -281,8 +364,11 @@ def doctor(connect: bool = True) -> str:
         lines.append("FAIL: " + ", ".join(failed))
         lines.append("Следующий шаг: прочитайте detail и выполните "
                      "рекомендацию; для COM это disconnect и повтор.")
-    elif warned:
-        lines.append("WARN: " + ", ".join(warned))
+    elif warned or blocked:
+        if blocked:
+            lines.append("BLOCKED: " + ", ".join(blocked))
+        if warned:
+            lines.append("WARN: " + ", ".join(warned))
         lines.append("Сервер работоспособен; предупреждения не блокируют "
                      "сборку модели.")
     else:

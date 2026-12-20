@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from fastmcp.exceptions import ToolError
 from simintech_api import ComCallError, ProjectError
 
 from simintech_mcp.server import mcp
@@ -1151,38 +1150,40 @@ async def test_save_project_refuses_identical_rewrite_on_coarse_fs(
     assert not target.exists(), "отказ не имеет права заменять целевой"
 
 
-def test_status_refuses_when_com_unavailable(monkeypatch):
-    """`status` отказывает, если подключиться не удалось.
-
-    Текстом это выглядело бы успехом для клиента, доверяющего `isError`.
-    """
+def test_status_is_passive_without_session(monkeypatch):
+    """`status` пассивен: не создаёт клиента и не подключается к COM."""
 
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(session, "_client", None)
+    monkeypatch.setattr(session, "_project", None)
 
     def unavailable():
-        raise RuntimeError("COM не зарегистрирован")
+        raise AssertionError("status не должен вызывать ensure_client")
 
     monkeypatch.setattr(session, "ensure_client", unavailable)
 
-    with pytest.raises(ToolError, match="недоступен"):
-        project_tools.status()
+    text = project_tools.status()
+
+    assert "Активной сессии нет" in text
+    assert "Режим исполнения" in text
 
 
 def test_status_names_ownership(monkeypatch):
-    """`status` называет владение сессией: подключение только к своему.
-
-    Гейт владения пропускает лишь OWNED-процессы (`session._require_owned`),
-    и `status` это подтверждает явно — клиенту видно, что сервер работает со
-    своим экземпляром, а не с чужим.
-    """
+    """`status` называет владение уже открытой сессии без COM-опроса."""
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(session, "ensure_client", lambda: _OwnedClientStub())
+    monkeypatch.setattr(session, "_client", _OwnedClientStub())
+
+    def unavailable():
+        raise AssertionError("status не должен вызывать ensure_client")
+
+    monkeypatch.setattr(session, "ensure_client", unavailable)
 
     text = project_tools.status()
 
     assert "PID=4242" in text
     assert "ownership=owned" in text
+    assert "пассивно" in text
 
 
 # ─── Фатальный CloseProject при переключении ─────────────────────

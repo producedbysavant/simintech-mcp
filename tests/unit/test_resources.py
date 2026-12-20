@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 
-from simintech_mcp import catalog, resources, sandbox, session, skills
+from simintech_mcp import catalog, resources, sandbox, skills
 
 from _support import _resource_text, _write_skill
 
@@ -263,14 +261,14 @@ def test_resource_skills_marks_unreadable_skill(monkeypatch, tmp_path):
 
 
 def test_resource_status_returns_text_on_failure(monkeypatch):
-    """А ресурс `simintech://status` ту же причину отдаёт текстом."""
+    """А ресурс `simintech://status` причину отказа отдаёт текстом."""
 
-    monkeypatch.setattr(sys, "platform", "win32")
+    from fastmcp.exceptions import ToolError
 
-    def unavailable():
-        raise RuntimeError("COM не зарегистрирован")
+    def unavailable() -> str:
+        raise ToolError("COM не зарегистрирован")
 
-    monkeypatch.setattr(session, "ensure_client", unavailable)
+    monkeypatch.setattr(resources.project_tools, "status", unavailable)
 
     assert "недоступен" in resources.resource_status()
 

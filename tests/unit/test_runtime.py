@@ -520,6 +520,7 @@ def test_shutdown_server_releases_on_com_thread_and_exits(monkeypatch):
     monkeypatch.setattr(runtime, "_COM_EXECUTOR", FakeExecutor())
     monkeypatch.setattr(runtime, "_exit_process",
                         lambda code: calls.append(("exit", code)))
+    monkeypatch.setattr(session, "current_client", lambda: object())
     monkeypatch.setattr(session, "clear_client",
                         lambda: released.append(True))
 

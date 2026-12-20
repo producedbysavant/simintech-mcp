@@ -64,6 +64,40 @@ class CliArtifactError(CliError):
     """Ожидаемый артефакт или маркер не создан (или не обновлен)."""
 
 
+def _require_process_launch(operation: str) -> None:
+    """Барьер режима до поиска mmain.exe, копирования и любого Popen.
+
+    Проверка срабатывает и при прямом вызове движка, а не только в
+    MCP-инструменте: в режиме ``file`` запуск SimInTech запрещён, а при
+    активной живой COM-сессии общий профиль занят чужим процессом.
+    """
+    from .execution import (
+        PolicyRefusal,
+        PolicyRefusalInfo,
+        current_policy,
+        require_process_launch,
+    )
+
+    require_process_launch(operation)
+    try:
+        from . import session as _session
+        client = _session.current_client()
+    except Exception:                                         # noqa: BLE001
+        client = None
+    if client is not None:
+        policy = current_policy()
+        raise PolicyRefusal(PolicyRefusalInfo(
+            code="process_conflict_with_com_session",
+            mode=policy.mode.value,
+            operation=operation,
+            requested="process",
+            reason=("запуск CLI запрещён при активной COM-сессии: общий "
+                    "профиль SimInTech уже используется живым процессом"),
+            hint=("Завершите живую сессию (`disconnect`) или работайте с "
+                  "файловыми инструментами без запуска mmain.exe."),
+        ))
+
+
 # ─── Коды выхода ──────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -1008,6 +1042,7 @@ def run_macro(
     код при созданном маркере дает успех с предупреждением, а нулевой код без
     маркера - отказ.
     """
+    _require_process_launch("run_macro_file")
     timeout_s = validate_positive_number(timeout, "timeout")
     validate_path_arg(project_path, "project_path")
     if "\x00" in macro_text:
@@ -1114,6 +1149,7 @@ def _convert_project_impl(
         run_callable: Optional[RunCallable],
         env: Optional[Mapping[str, str]],
 ) -> CliRunResult:
+    _require_process_launch(operation)
     timeout_s = validate_positive_number(timeout, "timeout")
     validate_path_arg(project_path, "project_path")
     validate_path_arg(output_path, "output_path")
@@ -1256,6 +1292,7 @@ def run_project_file(
     /exitonstop`. Результат расчета по файлу не проверяется: код возврата
     не доказывает успешный расчет, поэтому в предупреждениях это сказано.
     """
+    _require_process_launch("run_project_file")
     timeout_s = validate_positive_number(timeout, "timeout")
     validate_path_arg(project_path, "project_path")
     if end_time is not None:
