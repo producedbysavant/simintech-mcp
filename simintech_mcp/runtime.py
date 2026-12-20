@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import sys
 import threading
@@ -335,29 +336,45 @@ def _force_rescue() -> str:
         created_at: Optional[float] = None
         executable = ""
         identity_pid: Optional[int] = None
-        if isinstance(identity, tuple):
-            pair = cast(Any, identity)
-            if len(pair) >= 2:
-                raw_created: Any = pair[0]
-                raw_exec: Any = pair[1]
+        parsed = True
+        try:
+            if isinstance(identity, tuple):
+                pair = cast(Any, identity)
+                if len(pair) >= 2:
+                    raw_created: Any = pair[0]
+                    raw_exec: Any = pair[1]
+                    created_at = (
+                        float(raw_created)
+                        if raw_created is not None else None)
+                    executable = str(raw_exec) if raw_exec else ""
+                elif len(pair) == 1:
+                    raw_created = pair[0]
+                    created_at = (
+                        float(raw_created)
+                        if raw_created is not None else None)
+            elif identity is not None:
+                obj: Any = identity
+                raw_created = getattr(obj, "created_at", None)
                 created_at = (
-                    float(raw_created) if raw_created is not None else None)
+                    float(raw_created)
+                    if raw_created is not None else None)
+                raw_exec = getattr(obj, "executable", "")
                 executable = str(raw_exec) if raw_exec else ""
-            elif len(pair) == 1:
-                raw_created = pair[0]
-                created_at = (
-                    float(raw_created) if raw_created is not None else None)
-        elif identity is not None:
-            obj: Any = identity
-            raw_created = getattr(obj, "created_at", None)
-            created_at = (
-                float(raw_created) if raw_created is not None else None)
-            raw_exec = getattr(obj, "executable", "")
-            executable = str(raw_exec) if raw_exec else ""
-            raw_pid = getattr(obj, "pid", None)
-            if raw_pid is not None:
-                identity_pid = int(raw_pid)
-        proven = (created_at is not None or bool(executable))
+                raw_pid = getattr(obj, "pid", None)
+                if raw_pid is not None:
+                    identity_pid = int(raw_pid)
+        except (TypeError, ValueError, OverflowError):
+            parsed = False
+            created_at = None
+            executable = ""
+        # Одного пути исполняемого файла недостаточно: после
+        # переиспользования PID тот же путь совпал бы у чужого процесса.
+        proven = (
+            parsed
+            and created_at is not None
+            and math.isfinite(created_at)
+            and bool(executable)
+        )
         if identity_pid is not None:
             try:
                 if int(identity_pid) != int(pid):

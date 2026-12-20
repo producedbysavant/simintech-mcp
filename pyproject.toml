@@ -164,13 +164,13 @@ dependencies = [
     # ожидания роста времени; squash-коммит main после PR #113. Тег не
     # выпускался, ревизия зафиксирована ниже.
     # sha: f191c48c06a2d96a7843b92854a9baf345cda93a
-    # aade146: вершина ветки feat/headless-cli-p0 библиотеки: единый
+    # 7717eca: вершина ветки feat/headless-cli-p0 библиотеки: единый
     # headless-исполнитель (`simintech_api.headless`: аренда профиля, Job,
     # изолированная рабочая копия, журнал и проверка результата),
     # необязательная группа `com` с comtypes и адаптеры CLI/SDB. Ветка
-    # отправлена в origin; ревизия закреплена коммитом до выпуска.
-    # sha: aade146814743d2b5e3187946974cffcdf28580d
-    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@aade146814743d2b5e3187946974cffcdf28580d",
+    # отправляется в origin; ревизия закреплена коммитом до выпуска.
+    # sha: 7717eca67f19ee3a847c4c9974a05f81b320a7bc
+    "simintech-api @ git+https://github.com/producedbysavant/simintech-code@7717eca67f19ee3a847c4c9974a05f81b320a7bc",
     # MCP SDK v2: FastMCP 4 работает на нём. Прямая нижняя граница важна:
     # на 1.x поля аннотаций camelCase, на 2.x snake_case, и сервер не должен
     # молча ставиться со старым SDK.
@@ -190,7 +190,7 @@ dependencies = [
 # `simintech-api[com]` (comtypes) с той же закрепленной ревизией. Отказ
 # COMClient.connect без comtypes называет эту группу в сообщении.
 com = [
-    "simintech-api[com] @ git+https://github.com/producedbysavant/simintech-code@aade146814743d2b5e3187946974cffcdf28580d",
+    "simintech-api[com] @ git+https://github.com/producedbysavant/simintech-code@7717eca67f19ee3a847c4c9974a05f81b320a7bc",
 ]
 test = [
     "pytest>=9.0",

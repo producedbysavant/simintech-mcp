@@ -423,6 +423,57 @@ def test_rescue_fails_closed_on_reused_pid(monkeypatch):
     assert reset_calls == [{"release_lock": False}]
 
 
+def test_rescue_path_only_identity_does_not_terminate(monkeypatch):
+    from types import SimpleNamespace
+
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = SimpleNamespace(
+            pid=4242, created_at=None,
+            executable="C:\\SimInTech\\mmain.exe")
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: calls.append(args) or True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert calls == []
+    assert "идентичность процесса не подтверждена" in text
+    assert "чужой процесс не трогается" in text
+
+
+def test_rescue_malformed_identity_does_not_terminate(monkeypatch):
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = ("not-a-number", "C:\\SimInTech\\mmain.exe")
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: calls.append(args) or True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert calls == []
+    assert "идентичность процесса не подтверждена" in text
+
+
 def test_rescue_without_process_identity_does_not_terminate(monkeypatch):
     from simintech_api import SessionOwnership
     from simintech_api.utils import processes as processes_mod

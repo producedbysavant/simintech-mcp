@@ -91,6 +91,10 @@ def _isolate_cli_headless(tmp_path, tmp_path_factory, monkeypatch):
         "mutex_backend": _InMemoryMutexBackend(),
         "profile_owner_file": str(tmp_path / "profile.owner"),
         "profile_state_file": str(tmp_path / "profile.state.json"),
+        # В unit-тестах не опрашиваем реальные процессы системы: внешние
+        # сканеры (wmic/tasklist/powershell) зависят от машины и запрещены
+        # сторожами subprocess в тестах политики.
+        "process_lister": lambda: (),
     })
     previous_owner = profile_mod._process_owner
     profile_mod._process_owner = None
