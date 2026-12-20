@@ -150,6 +150,10 @@ async def test_all_81_tools_no_com_or_process_in_strict_mode(
               and policy.mode is execution.ExecutionMode.FILE):
             assert isinstance(error, execution.PolicyRefusal), tool.name
             assert error.code == "process_forbidden_by_mode"
+        elif (plan.kind is execution.RouteKind.CLI
+              and policy.mode is execution.ExecutionMode.AUTO):
+            assert isinstance(error, execution.PolicyRefusal), tool.name
+            assert error.code == "route_unverified_by_mode", tool.name
         elif plan.kind is execution.RouteKind.PASSIVE:
             assert error is None and isinstance(outcome, str), tool.name
             assert outcome

@@ -577,7 +577,7 @@ def test_cli_engine_refuses_process_in_file_before_mmain(
 
 
 @pytest.mark.parametrize("backend,no_com", [
-    ("cli", ""), ("auto", ""), ("", "1"),
+    ("cli", ""), ("", "1"),
 ])
 def test_cli_route_allowed_with_fake_runner_no_com(
         monkeypatch, tmp_path, backend, no_com):
@@ -606,6 +606,34 @@ def test_cli_route_allowed_with_fake_runner_no_com(
     assert calls and "/saveas" in calls[0] and str(out) in calls[0]
     assert guard.violations == []
     assert "DEFAULT_RUNNER" not in guard.violations
+
+
+def test_cli_route_unverified_refused_in_auto_before_process(
+        monkeypatch, tmp_path):
+    """Явный auto не исполняет unverified CLI-маршрут и не уходит в COM."""
+    _set_env(monkeypatch, backend="auto")
+    guard = _Guard(monkeypatch).install()
+    monkeypatch.setattr(session, "_client", None)
+    project = tmp_path / "model.prt"
+    project.write_bytes(b"PRT")
+    out = tmp_path / "model.xprt"
+    probes: List[str] = []
+
+    def no_mmain(*args: Any, **kwargs: Any) -> str:
+        probes.append("find_mmain")
+        raise AssertionError("mmain.exe не должен искаться в auto")
+
+    monkeypatch.setattr(cli_engine, "find_mmain", no_mmain)
+
+    with pytest.raises(execution.PolicyRefusal) as excinfo:
+        cli_ops.convert_project(
+            project_path=str(project), output_path=str(out))
+
+    assert excinfo.value.code == "route_unverified_by_mode"
+    assert "unverified" in str(excinfo.value)
+    assert probes == []
+    assert not out.exists()
+    assert guard.violations == []
 
 
 def test_cli_refused_with_active_com_session(monkeypatch, tmp_path):
