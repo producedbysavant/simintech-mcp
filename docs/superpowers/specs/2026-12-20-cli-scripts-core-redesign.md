@@ -592,33 +592,110 @@ COM `SetPageScript` или GUI), скрипт блока «Язык програ
 ## 12. Состояние реализации этой ветки
 
 - `capabilities.py`: реестр операций и выбор backend; ресурс
-  `simintech://capabilities`; `simulate` честно объявлен COM-only на текущем
-  инструменте, офлайн-прогон отдельным `run_project_file`.
-- `cli_engine.py` + `tools/cli_ops.py`: `convert_project` (`/saveas` с
-  `/close /exit`), `run_macro_file` (копия с `.mgr`/`.db`, cwd копии,
-  `{project}` с прямыми слэшами, авто `closeapp`, маркер и артефакты),
-  `run_project_file` (`/start /run /exitonstop`, `/setparameter endtime`),
-  фейковые unit-тесты, проверка артефакта первична по rc.
-- `page_index.py`: один проход страницы, O(1) поиск, кэш по поколению
-  сессии; переведены `resolve_block`, `block_by_id`, `list_blocks`,
-  `layout_place`, `set_block_center`, `fit_value_labels`, `_walk_pages` и др.
-- `project_snapshot.py`: один `SaveProjectXML` на серию чтений, паритет
-  свойств и COM fallback для неполных данных; `get_block_params` по снимку.
-- `contour_plan.py` + `tools/apply_edits.py`: пачки правок скриптом
-  (`set_prop`/`set_formula`/`set_as_string`/`set_position`/`rename`/
-  `init_object`/`normalize_wire`), бюджет длины, readback, запрет
-  `CreateModel+RemovePrimitive`; `rename_blocks` переведён на пачки
-  (31 блок: 3 контура вместо 62).
-- Unit-набор и статические проверки зелены; живые пробы на Windows еще
-  требуются для CLI/macros и no-COM сценария.
+  `simintech://capabilities` и машинные формы; `simulate` честно объявлен
+  COM-only на текущем инструменте, офлайн-прогон отдельным `run_project_file`.
+- `route_manifest.py`: явный реестр 81 инструмента и 87 вариантов маршрута;
+  статусы `verified` получили только файловые и пассивные варианты,
+  подтвержденные unit-тестами P01. Живые COM-маршруты и CLI-запуск
+  `mmain.exe` остаются `unverified` до стендовых Windows-проб.
+- Пин `simintech-api` обновлен на
+  `aade146814743d2b5e3187946974cffcdf28580d` (вершина `feat/headless-cli-p0`),
+  якорь `# sha:` и история пинов обновлены. Необязательная группа MCP `com`
+  ссылается на `simintech-api[com]` с той же ревизией; базовые файловые и
+  CLI-инструменты работают без `comtypes`, а отказ `COMClient.connect()` без
+  него называет установку группы. `scripts/check_pins.py` проверяет и
+  обычные, и опциональные git-пины (включая запись с extras).
+- `cli_engine.py`: тонкий адаптер над `simintech_api.headless` без
+  собственного `subprocess`/Popen, профильного замка и Job-кода. Публичные
+  имена, исключения, `CliRunResult` и builders сохранены; результат несет
+  `process_status`/`effect_status`/`publication_status`/`cleanup_status`,
+  `verified`, ревизии, opid, логи и артефакты. Политика режима и конфликт с
+  живой COM-сессией проверяются до любых побочных действий; занятый профиль
+  дает `PolicyRefusal(code="profile_busy")` без ожидания и без завершения
+  чужих процессов; блокирующий журнал требует сверки до новой записи.
+- `tools/cli_ops.py`: `convert_project` по умолчанию пишет результат в
+  каталог результатов (`SIMINTECH_OUTPUT_DIR`), проверяет цель песочницей
+  и запрет записи в дерево исходника; среда получает изолированную копию и
+  временное назначение с правильным расширением, выход независимо
+  проверяется (`.xprt` XML/страница, `.prt` zlib/шапка) и только затем
+  атомарно публикуется. `run_macro_file` передает `marker_path`,
+  `marker_token`, `output_path`, `expected_sha256`, `opid`; экспертный
+  макрос не переписывается подстановками и без объявленного доказательства
+  честно `unverified`; старый, пустой, чужой маркер и маркер без
+  токена/opid не принимаются. `run_project_file` принимает
+  `output_paths`/`expected_lines`/`expected_text` и подтверждает эффект
+  только по свежему сохраненному выходу и совпавшим строкам, иначе
+  `unverified`. Совместимые строки ответа (opid, rc, статусы, ревизия,
+  артефакты, лог) сохранены.
+- Аренда профиля: MCP больше не берет параллельный `com_mutex.acquire()`
+  вокруг `COMClient.connect()`. Единый владелец аренды это
+  `ProfileLease` библиотеки (тот же `Local\sitECRT-com-session`); при
+  сбросе/забывании клиента `disconnect()` библиотеки отпускает аренду
+  только при подтвержденной очистке или EXTERNAL, а живой UNKNOWN-процесс
+  оставляет диагностику. Легаси-модуль `com_mutex` и его тесты сохранены,
+  `profile_lock_held()`/`profile_lock_held_by_other_thread()` учитывают
+  файл владельца библиотеки. Добавлены тесты на повторный connect после
+  сброса мертвой сессии, отсутствие лишнего захвата и занятый профиль.
+- `execution/workspaces.py`: `FileWorkspace`/`WorkingRevision` с
+  `origin_path`, изолированной копией `working_path`, снимком `.xprt`,
+  `revision`/`content_hash`/`dependency_hash` (SHA-256 содержимого и
+  манифеста зависимостей, `mtime`/`size` только подсказка), `dirty` и
+  `state`. Операции `open/stage/snapshot/publish`; LRU-кэш снимков по
+  `(content_hash, revision)`; подтвержденная публикация инвалидирует кэш,
+  `project_snapshot`, `model_store` (только `bound=True`) и `page_index`,
+  сбой оставляет `dirty`/`unknown`; исторические `bound=False` снимки не
+  ломаются. Подтвержденная конвертация регистрирует выход как рабочую
+  ревизию, `load_model(path=...)` читает согласованный кэш снимка и
+  добавляет ревизию в подсказки; `status`/`doctor`/`execution.service`
+  показывают последнюю ревизию и `live=unverified`, не выдавая диск за
+  живую сессию.
+- `page_index.py`, `project_snapshot.py`, `contour_plan.py`,
+  `tools/apply_edits.py`, `tools/xprt.py`: прежние оптимизации чтения и
+  правок сохранены; снимки и индексы привязаны к поколению/ревизии.
+- Первый сквозной сценарий без COM (имитация headless-процесса и фейкового
+  backend аренды): `tests/unit/test_cli_first_scenario.py` проходит
+  `doctor(connect=False) -> convert_project(.prt -> .xprt) -> load_model ->
+  get_model_manifest -> query_model -> run_project_file(end_time,
+  output_paths, expected_lines) -> read_output_file -> record_experiment ->
+  повторный load_model`, сверяет хеши/ревизии и неизменность исходника;
+  COM/executor/реальный процесс не вызываются, fake CLI-запуск ровно два.
+- Прочие проверки: unit-набор и статические проверки зелены; flake8, mypy
+  (Windows), pyright strict по измененным/новым модулям, `check_pins.py`,
+  `public_data_check.py` и `git diff --check` чисты.
 
-- Чистка COM-дублей: `tools/xprt.py` удалён, `ProjectSnapshot.xml_text()` и
-  общий кэш снимка используются в `get_block_params`/`list_annotations`/
-  `get_block_script`; `model_ir` и `submodel` снимают `.xprt` через
-  `ProjectSnapshot`; сырые COM-обходы портов сведены в `port_probe.py`;
-  `PageIndex` обслуживает `rename`, `apply_edits`, `wires`, `layout*`,
-  `fits`, `check_model`, `model_text*`; `page_script.reset_page_caches()`
-  сбрасывает кэши страницы и снимка после любого контурного прогона.
-- Проверка после чистки: `2125 passed, 5 skipped`; `flake8`, `mypy`
-  (Windows, 64 файла), `pyright` strict (изменённые и новые модули, 0
-  ошибок), `public_data_check.py` и `git diff --check` чисты.
+### 12.1 Что проверено имитацией и что требуют Windows-пробы
+
+Проверено unit/имитацией без `mmain.exe`:
+
+- P01: отсутствие скрытого COM, COM-пула, `ScriptBridge` и реальных
+  процессов во всех строгих режимах и в сквозном сценарии.
+- P02 (часть): единая аренда профиля и её освобождение по правилам
+  библиотеки, отказы занятого профиля/чужой сессии, сброс сессии и очистка
+  рабочей копии на фейковой фабрике процессов и фейковом backend аренды.
+- P03 (имитация): изолированная копия, неизменный исходник и sidecar,
+  временное назначение с правильным расширением, независимая проверка и
+  атомарная публикация без повреждения цели при конкуренции.
+- P04 (имитация): свежесть/полнота/токен/opid/проект маркера, отказ на
+  пустом, старом, чужом маркере и без токена, различение `partial` при
+  аварии после записи и `verified` только по доказательству.
+- P05 (имитация): разбор `.xprt`, `load_model`/`get_model_manifest`/
+  `query_model` по файлу, кэш снимка по ревизии и инвалидация представлений.
+- P09 (имитация): проверка свежих строк результата и модельного времени
+  `run_project_file` на фейковом процессе; расчёт без доказательства
+  остается `unverified`.
+
+Остаются непроверенными и требуют Windows-стенда с настоящим `mmain.exe`
+(статусы `unverified` не завышаются):
+
+- P02: реальный Job Object (`CREATE_SUSPENDED`, `AssignProcessToJobObject`,
+  `KILL_ON_JOB_CLOSE`), подтверждение ухода дерева процессов, взаимодействие
+  с чужим GUI и параллельным COM-клиентом.
+- P03: реальные `/saveas` `.prt -> .xprt` и `.xprt -> .prt`, вендорские
+  файлы и кириллица/пробелы, аварии на выходе без осиротевших процессов.
+- P04: глобальный макрос `openproject` + маркер `createfile/writelnutf8` +
+  `saveproject`, реальный cp1251 вывод и `closeapp`.
+- P05: снимок живого проекта через `SaveProjectXML`, паритет свойств с COM
+  и повторное открытие; реальная конвертация вендорских проектов.
+- P09: реальный расчёт до заданного времени, блок «В файл»,
+  `getprojectdataptr`/`runprojectto`, база сигналов и экспорт.
+- P12: любые живые COM-маршруты и сверка с прежним COM-поведением.
