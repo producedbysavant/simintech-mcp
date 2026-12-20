@@ -122,15 +122,11 @@ def _topology_source() -> Any:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def read_model(path: str, sources: List[str],
-               strict: bool) -> tuple[ModelIR, bool, Optional[int]]:
-    """Собрать Model IR из файла или текущего проекта без снимка в кэше.
-
-    Возвращает модель, признак привязки к проекту и id проекта. Нужна и
-    `load_model`, который кладёт результат в `model_store`, и инструментам,
-    которым модель нужна только для проверки: снимок после мутирующего
-    вызова всё равно устарел бы.
-    """
+def _read_model_impl(
+        path: str, sources: List[str], strict: bool,
+) -> tuple[ModelIR, bool, Optional[int],
+           Optional[workspaces.WorkingRevision]]:
+    """Собрать Model IR и, при чтении кэша, использованную рабочую ревизию."""
     if path:
         inferred = _source_from_path(path)
         if sources and sources != [inferred]:
@@ -142,13 +138,13 @@ def read_model(path: str, sources: List[str],
             resolved = sandbox.resolve_output_path(path)
             snapshot = workspaces.verified_snapshot_for_path(resolved)
             if snapshot is not None:
-                cached, _revision = snapshot
+                cached, revision = snapshot
                 if len(cached) > MAX_MODEL_BYTES:
                     raise ToolError(
                         f"файл {name} больше {MAX_MODEL_BYTES} байт")
                 model = parse_xprt(cached, source_name=name)
                 built = build_model_ir(xprt=model, strict=strict)
-                return built, False, None
+                return built, False, None, revision
         data, truncated, error = sandbox.load_result_file(
             path, MAX_MODEL_BYTES, sandbox.MISSING_PROJECT_FILE)
         if error:
@@ -170,7 +166,7 @@ def read_model(path: str, sources: List[str],
                 topology=topology_to_ir(parse_topology(raw_text),
                                         source_name=name),
                 strict=strict)
-        return built, False, None
+        return built, False, None, None
     project_id = _current_project_id()
     xprt: Optional[ModelIR] = None
     text: Optional[ModelIR] = None
@@ -187,7 +183,21 @@ def read_model(path: str, sources: List[str],
         topology = topology_to_ir(_topology_source(), source_name="topology")
     built = build_model_ir(xprt=xprt, text=text, topology=topology,
                            strict=strict)
-    return built, True, project_id
+    return built, True, project_id, None
+
+
+def read_model(path: str, sources: List[str],
+               strict: bool) -> tuple[ModelIR, bool, Optional[int]]:
+    """Собрать Model IR из файла или текущего проекта без снимка в кэше.
+
+    Возвращает модель, признак привязки к проекту и id проекта. Нужна и
+    `load_model`, который кладёт результат в `model_store`, и инструментам,
+    которым модель нужна только для проверки: снимок после мутирующего
+    вызова всё равно устарел бы.
+    """
+    built, bound, project_id, _revision = _read_model_impl(
+        path, sources, strict)
+    return built, bound, project_id
 
 
 def _semantics(model: ModelIR) -> Dict[str, Any]:
@@ -316,21 +326,16 @@ def load_model(path: str = "",
             f"неизвестные источники {unknown}; допустимы {list(_SOURCES)}")
     if not chosen:
         raise ToolError("sources пуст: нужен хотя бы один источник")
-    model, bound, project_id = read_model(path, chosen, strict)
+    model, bound, project_id, workspace_revision = _read_model_impl(
+        path, chosen, strict)
     ref = model_store.store(model, bound=bound, project_id=project_id)
     extra_hints: List[str] = []
-    if path:
-        try:
-            resolved_path = sandbox.resolve_output_path(path)
-        except ToolError:
-            resolved_path = ""
-        revision = workspaces.revision_for_path(resolved_path)
-        if revision is not None:
-            extra_hints.append(
-                f"снимок согласован с рабочей ревизией "
-                f"{revision.revision[:16]} "
-                f"(content_hash {revision.content_hash[:12]}), "
-                f"live=unverified")
+    if workspace_revision is not None:
+        extra_hints.append(
+            f"снимок согласован с рабочей ревизией "
+            f"{workspace_revision.revision[:16]} "
+            f"(content_hash {workspace_revision.content_hash[:12]}), "
+            f"live=unverified")
     if not path and session.file_changed_on_disk() is True:
         extra_hints.append(
             "файл проекта изменён на диске после открытия: снимок IR может "

@@ -374,6 +374,34 @@ async def test_run_macro_file_marker_token_verifies_effect(
 
 
 @pytest.mark.anyio
+async def test_run_macro_file_output_proof_verifies_structured_output(
+        tmp_path, results_dir, fake_engine):
+    project = _make_project(tmp_path)
+
+    def behaviour(cmd, timeout, kwargs):
+        cwd = Path(kwargs.get("cwd"))
+        (cwd / "out.xprt").write_text(VALID_XPRT, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    fake_engine["behaviour"] = behaviour
+    text = await _call("run_macro_file", {
+        "project_path": str(project),
+        "macro_text": "initialization\nend;",
+        "output_path": "out.xprt",
+    })
+    assert "verified" in text
+    assert "эффект подтвержден" in text
+    assert "out.xprt" in text
+    error = await _call_error("run_macro_file", {
+        "project_path": str(project),
+        "macro_text": "initialization\nend;",
+        "expected_sha256": "a" * 64,
+    })
+    assert "marker_path" in error
+    assert "expected_sha256" in error
+
+
+@pytest.mark.anyio
 async def test_run_macro_file_rejects_foreign_marker_and_missing_token(
         tmp_path, results_dir, fake_engine):
     project = _make_project(tmp_path)

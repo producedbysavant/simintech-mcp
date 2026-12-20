@@ -75,6 +75,7 @@ from simintech_api.headless import (
     validate_opid,
     validate_path_arg,
     validate_positive_number,
+    verify_result_file,
 )
 from simintech_api.headless.process import ProcessRunner
 from simintech_api.headless.workspace import is_within
@@ -839,6 +840,15 @@ def _allowed_policy_roots(
 
 # ─── run_macro ────────────────────────────────────────────────────
 
+def _validate_expert_output(path: str) -> bool:
+    """Независимая проверка формата объявленного выхода экспертного макроса."""
+    try:
+        check = verify_result_file(path)
+    except Exception:                                          # noqa: BLE001
+        return False
+    return bool(check.ok and check.verified)
+
+
 def run_macro(
         project_path: str,
         macro_text: str,
@@ -860,8 +870,9 @@ def run_macro(
     """Выполнить экспертный макрос через общий headless-исполнитель.
 
     Произвольный текст макроса передаётся библиотеке без переписывания
-    подстановками. Без объявленного доказательства (маркер с уникальным
-    токеном/opid или выход с валидатором) результат остаётся ``unverified``.
+    подстановками. Без объявленного доказательства (свежий маркер с
+    уникальным токеном/opid или объявленный ``output_path``, независимо
+    проверенный ``verify_result_file``) результат остаётся ``unverified``.
     """
     _require_process_launch("run_macro_file")
     timeout_s = validate_positive_number(timeout, "timeout")
@@ -890,6 +901,16 @@ def run_macro(
             "marker_token указан без marker_path")
     if output_path is not None:
         validate_path_arg(output_path, "output_path")
+    if expected_sha256:
+        if not marker_path:
+            raise CliValidationError(
+                "expected_sha256: без marker_path ожидаемый хеш не "
+                "проверяется и не принимается как доказательство")
+        if (len(expected_sha256) != 64
+                or any(ch not in "0123456789abcdefABCDEF"
+                       for ch in expected_sha256)):
+            raise CliValidationError(
+                "expected_sha256: ожидается SHA-256 из 64 hex-символов")
     source_abs = _validate_source_file(project_path, "project_path")
     opid_value = validate_opid(opid) if opid else generate_opid()
     log_dir = _log_dir_for(opid_value, artifacts_dir)
@@ -905,6 +926,8 @@ def run_macro(
         opid=opid_value,
         keep_staged=bool(keep_copy),
         env=env,
+        validator=(
+            _validate_expert_output if output_path is not None else None),
     )
     sink: Dict[str, Any] = {}
     result = _run_headless(

@@ -369,6 +369,64 @@ def test_run_macro_marker_rejects_crash_missing_stale_and_foreign(
     assert "маркер" in result5.error.lower()
 
 
+def test_run_macro_output_proof_uses_format_validator(tmp_path, monkeypatch):
+    project = _project(tmp_path)
+
+    def structured(cmd, timeout=None, **kwargs):
+        cwd = Path(kwargs.get("cwd"))
+        time.sleep(0.01)
+        (cwd / "out.xprt").write_text(VALID_XPRT, encoding="utf-8")
+        return _fake_result(cmd, returncode=0)
+
+    result = cli_engine.run_macro(
+        str(project), "macro", mmain_path=str(tmp_path / "mmain.exe"),
+        artifacts_dir=str(tmp_path / "art1"), run_callable=structured,
+        output_path="out.xprt")
+    assert result.process_status == "completed"
+    assert result.effect_status == "verified"
+    assert result.verified is True and result.ok is True
+    assert any(Path(item).name == "out.xprt" for item in result.artifacts)
+
+    _use_txn(tmp_path, monkeypatch, "txn-txt")
+
+    def plain_text(cmd, timeout=None, **kwargs):
+        cwd = Path(kwargs.get("cwd"))
+        time.sleep(0.01)
+        (cwd / "out.txt").write_text("plain", encoding="utf-8")
+        return _fake_result(cmd, returncode=0)
+
+    text_result = cli_engine.run_macro(
+        str(project), "macro", mmain_path=str(tmp_path / "mmain.exe"),
+        artifacts_dir=str(tmp_path / "art2"), run_callable=plain_text,
+        output_path="out.txt")
+    assert text_result.process_status == "completed"
+    assert text_result.effect_status == "unverified"
+    assert text_result.verified is False and text_result.ok is False
+
+
+def test_run_macro_expected_sha256_requires_marker(tmp_path):
+    project = _project(tmp_path)
+    calls = []
+
+    def runner(cmd, timeout=None, **kwargs):
+        calls.append(cmd)
+        return _fake_result(cmd, returncode=0)
+
+    with pytest.raises(cli_engine.CliValidationError) as excinfo:
+        cli_engine.run_macro(
+            str(project), "macro", mmain_path=str(tmp_path / "mmain.exe"),
+            artifacts_dir=str(tmp_path / "art"), run_callable=runner,
+            expected_sha256="a" * 64)
+    assert "marker_path" in str(excinfo.value)
+    with pytest.raises(cli_engine.CliValidationError):
+        cli_engine.run_macro(
+            str(project), "macro", mmain_path=str(tmp_path / "mmain.exe"),
+            artifacts_dir=str(tmp_path / "art"), run_callable=runner,
+            marker_path="marker.txt", marker_token="token-12345678",
+            opid="abc999", expected_sha256="not-a-sha")
+    assert calls == []
+
+
 def test_run_macro_marker_requires_token_and_opid_before_process(tmp_path):
     project = _project(tmp_path)
     calls = []

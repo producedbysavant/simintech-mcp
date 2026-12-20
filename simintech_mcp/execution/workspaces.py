@@ -246,6 +246,8 @@ class FileWorkspace:
         self._origin_fingerprint: Fingerprint = origin_fingerprint
         self._workspace: OperationWorkspace = workspace
         self._policy: WorkspacePolicy = workspace.policy
+        self._fingerprints: Tuple[Fingerprint, ...] = tuple(
+            staged.fingerprints)
         self._cache = cache if cache is not None else _SNAPSHOT_CACHE
 
     @classmethod
@@ -308,11 +310,37 @@ class FileWorkspace:
             cache=cache,
         )
 
+    def dependencies_match(self) -> bool:
+        """Совпадают ли зависимости (sidecar/конфиги/субмодели) на диске."""
+        for item in self._fingerprints:
+            if item.role == "project":
+                continue
+            current = fingerprint_optional(
+                item.path, relative_path=item.relative_path, role=item.role)
+            if current is None:
+                return False
+            if not current.content_matches(item) or current.size != item.size:
+                return False
+        return True
+
     def origin_matches(self, current: Fingerprint) -> bool:
-        """Совпадает ли текущий отпечаток файла с основой открытия."""
-        return bool(
-            current.content_matches(self._origin_fingerprint)
-            and current.size == self._origin_fingerprint.size)
+        """Совпадает ли текущий файл и зависимости с основой открытия."""
+        if not (
+                current.content_matches(self._origin_fingerprint)
+                and current.size == self._origin_fingerprint.size):
+            return False
+        return self.dependencies_match()
+
+    def disk_matches(self, path: Optional[str] = None) -> bool:
+        """Совпадает ли файл на диске и все зависимости с ревизией."""
+        candidate = self.origin_path if path is None else path
+        try:
+            current = fingerprint_optional(candidate)
+        except Exception:                                      # noqa: BLE001
+            return False
+        if current is None:
+            return False
+        return self.origin_matches(current)
 
     def working_revision(self) -> WorkingRevision:
         return WorkingRevision(
@@ -360,6 +388,7 @@ class FileWorkspace:
         self.mtime_ns = main.mtime_ns
         self.files = tuple(item.relative_path for item in staged.fingerprints)
         self._origin_fingerprint = main
+        self._fingerprints = tuple(staged.fingerprints)
         self.dirty = False
         self.state = "clean"
         suffix = os.path.splitext(self.working_path)[1].lower()
@@ -738,7 +767,7 @@ def register_published_output(
 def verified_snapshot_for_path(
     path: str,
 ) -> Optional[Tuple[bytes, WorkingRevision]]:
-    """Снимок зарегистрированной ревизии файла, если файл не изменился."""
+    """Снимок зарегистрированной ревизии файла, если основа не изменилась."""
     if not path:
         return None
     resolved = os.path.abspath(path)
@@ -750,8 +779,10 @@ def verified_snapshot_for_path(
     try:
         current = compute_fingerprint(resolved)
     except Exception:                                          # noqa: BLE001
+        registry().invalidate_path(resolved, cleanup=True)
         return None
     if not workspace.origin_matches(current):
+        registry().invalidate_path(resolved, cleanup=True)
         return None
     try:
         data = workspace.snapshot_bytes()
@@ -761,11 +792,17 @@ def verified_snapshot_for_path(
 
 
 def revision_for_path(path: str) -> Optional[WorkingRevision]:
-    """Рабочая ревизия зарегистрированного пути, если она есть."""
+    """Рабочая ревизия зарегистрированного пути, если основа не изменилась."""
     if not path:
         return None
-    workspace = registry().lookup(os.path.abspath(path))
-    return None if workspace is None else workspace.working_revision()
+    resolved = os.path.abspath(path)
+    workspace = registry().lookup(resolved)
+    if workspace is None:
+        return None
+    if not workspace.disk_matches(resolved):
+        registry().invalidate_path(resolved, cleanup=True)
+        return None
+    return workspace.working_revision()
 
 
 def workspace_summary() -> Dict[str, Any]:

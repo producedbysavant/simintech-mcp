@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -238,14 +239,60 @@ def test_registry_published_output_and_load_model_snapshot_cache(
         from simintech_mcp.tools import model_ir
 
         loaded = model_ir.load_model(path=str(target))
+        loaded_data = json.loads(loaded)
         assert "live=unverified" in loaded
         assert workspace.revision[:16] in loaded
 
         target.write_text(XPRT_V2, encoding="utf-8")
         assert workspaces.verified_snapshot_for_path(str(target)) is None
+        assert workspaces.revision_for_path(str(target)) is None
+        assert workspaces.registry().lookup(str(target)) is None
+
+        changed = model_ir.load_model(path=str(target))
+        changed_data = json.loads(changed)
+        assert "рабочей ревизией" not in changed
+        assert workspace.revision[:16] not in changed
+        assert "live=unverified" not in changed
+        assert changed_data["content_hash"] != loaded_data["content_hash"]
+        assert changed_data["counts"]["objects"] == 2
     finally:
         workspaces.registry().clear()
 
     summary = workspaces.workspace_summary()
     assert summary["count"] == 0
     assert summary["latest"] is None
+
+
+def test_sidecar_change_invalidates_snapshot_and_revision(
+        tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    target = src / "model.xprt"
+    target.write_text(XPRT_V1, encoding="utf-8")
+    sidecar = src / "model.mgr"
+    sidecar.write_bytes(b"MGR1")
+    monkeypatch.setenv("SIMINTECH_TXN_ROOT", str(tmp_path / "ws-txn"))
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+    workspaces.registry().clear()
+
+    workspace = workspaces.register_published_output(
+        str(target), source="test")
+    try:
+        assert workspace is not None
+        assert workspace.dependency_hash
+        revision = workspaces.revision_for_path(str(target))
+        assert revision is not None
+        assert revision.dependency_hash == workspace.dependency_hash
+        assert workspaces.verified_snapshot_for_path(str(target)) is not None
+        assert workspaces.registry().lookup(str(target)) is workspace
+
+        sidecar.write_bytes(b"MGR2")
+        assert workspace.dependencies_match() is False
+        assert workspace.disk_matches(str(target)) is False
+        assert workspaces.verified_snapshot_for_path(str(target)) is None
+        assert workspaces.revision_for_path(str(target)) is None
+        assert workspaces.registry().lookup(str(target)) is None
+        assert workspaces.snapshot_cache().get(
+            workspace.content_hash, workspace.revision) is None
+    finally:
+        workspaces.registry().clear()
