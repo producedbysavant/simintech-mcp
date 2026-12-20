@@ -239,6 +239,28 @@ def _release_client_lease(client: Any) -> None:
         pass
 
 
+def _shutdown_dead_client(client: Any) -> None:
+    """Управляемо завершить свою сессию при сбросе мёртвого COM-прокси.
+
+    `COMClient.disconnect()` по правилам Task 6 намеренно оставляет аренду
+    профиля у живого OWNED-процесса: отпустить её может только тот же
+    клиент через `shutdown()`, а забытый клиент ничего не сможет снять и
+    следующий `connect()` получит `ProfileBusyError` на собственный PID.
+    Поэтому мёртвый сеанс закрывается `shutdown()` (проверка идентичности и
+    подтверждение выхода процесса); `disconnect()` остаётся для клиентов без
+    `shutdown` и как страховка штатного отпускания аренды.
+    """
+    if client is None:
+        return
+    shutdown = getattr(client, "shutdown", None)
+    if callable(shutdown):
+        try:
+            shutdown()
+        except Exception:                                      # noqa: BLE001
+            pass
+    _release_client_lease(client)
+
+
 def profile_lock_held() -> bool:
     """Удерживает ли этот процесс замок профиля (пассивная проверка).
 
@@ -336,11 +358,12 @@ def _drop_dead_session(*, release_lock: bool = True) -> None:
     Линии уходят вместе с проектом (`set_project`) — смена проекта и сброс
     линий остаются одной операцией.
 
-    `release_lock=True` передаёт аренду профиля библиотеке
-    (`client.disconnect()`): она отпускает её только при подтверждённом
-    завершении процесса (или EXTERNAL), иначе оставляет диагностику.
-    `release_lock=False` нужен спасательному пути: замок держит зависший
-    COM-поток, и из чужого потока его не снимают.
+    `release_lock=True` передаёт аренду профиля библиотеке: мёртвый клиент
+    закрывается `shutdown()` (он завершает свой OWNED-процесс и отпускает
+    аренду только при подтверждённой очистке), а `disconnect()` остаётся
+    запасным путём для клиентов без `shutdown`. `release_lock=False` нужен
+    спасательному пути: замок держит зависший COM-поток, и из чужого
+    потока его не снимают.
     """
     global _client
     previous: Any = cast(Any, _client)
@@ -348,7 +371,7 @@ def _drop_dead_session(*, release_lock: bool = True) -> None:
     set_pack(None)
     _client = None
     if release_lock:
-        _release_client_lease(previous)
+        _shutdown_dead_client(previous)
         com_mutex.release()
 
 

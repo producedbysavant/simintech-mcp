@@ -253,20 +253,22 @@ def disconnect() -> str:
         else:
             # «Завершён» называется по исходу `shutdown` (0.14.0: True —
             # процесс подтверждённо исчез проверкой живости, False —
-            # остался). Раньше безусловная формулировка выдавала бы
-            # недоказанное за факт (ревью #41), а собственное ожидание
-            # дублировало проверку библиотеки (ревью code#54).
-            if pid and outcome:
-                closed.append(f"процесс mmain.exe (PID {pid}) завершён")
+            # остался или очистка не подтверждена). Любой False, даже без
+            # известного pid, оставляет аренду профиля и замок за процессом.
+            if outcome:
+                if pid:
+                    closed.append(
+                        f"процесс mmain.exe (PID {pid}) завершён")
                 confirmed = True
             elif pid:
                 failed += (f" ВНИМАНИЕ: процесс mmain.exe (PID {pid}) "
                            f"после shutdown всё ещё жив — завершить не "
                            f"удалось; он мог остаться работать.")
             else:
-                # Собственного процесса нет (параметр pid не назван):
-                # очистка подтверждена отсутствием процесса.
-                confirmed = True
+                failed += (" ВНИМАНИЕ: shutdown не подтвердил завершение "
+                           "процесса (PID не назван): очистка не "
+                           "подтверждена, аренда профиля остаётся "
+                           "занятой до сверки.")
         if confirmed:
             release_outcome = session.release_com_lock()
             if release_outcome in ("not-owner", "release-failed"):
@@ -278,8 +280,12 @@ def disconnect() -> str:
         else:
             lock_kept = True
     summary = ", ".join(closed)
-    done = (f"Сессия завершена: {summary}, соединение разорвано"
-            if summary else "Сессия завершена: соединение разорвано")
+    if lock_kept:
+        done = ("Сессия сброшена, соединение разорвано"
+                + (f": {summary}" if summary else ""))
+    else:
+        done = (f"Сессия завершена: {summary}, соединение разорвано"
+                if summary else "Сессия завершена: соединение разорвано")
     if lock_kept:
         failed += (" Замок COM-сессии оставлен за процессом: очистка "
                    "mmain.exe не подтверждена (fail-closed), новый запуск "

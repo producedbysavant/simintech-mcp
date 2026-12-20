@@ -170,11 +170,12 @@ def _failure_message(label: str,
 
 
 def _needs_error(result: cli_engine.CliRunResult,
-                 *, require_verified: bool) -> bool:
+                 *, require_verified: bool,
+                 declared_proof: bool = False) -> bool:
     if result.process_status in (
             "failed", "crashed", "timed_out", "cancelled"):
         return True
-    if result.effect_status == "failed":
+    if result.effect_status in ("failed", "partial", "unknown"):
         return True
     if result.publication_status in (
             "failed", "published_cleanup_failed"):
@@ -185,11 +186,15 @@ def _needs_error(result: cli_engine.CliRunResult,
         return True
     if result.effect_status == "verified" and not result.verified:
         return True
+    if (declared_proof and result.effect_status == "unverified"
+            and not result.verified):
+        return True
     return False
 
 
 def _run_engine(label: str, call: Callable[..., cli_engine.CliRunResult],
                 *args: Any, require_verified: bool = False,
+                declared_proof: bool = False,
                 **kwargs: Any) -> cli_engine.CliRunResult:
     try:
         result = call(*args, **kwargs)
@@ -208,7 +213,9 @@ def _run_engine(label: str, call: Callable[..., cli_engine.CliRunResult],
             f"{label}: некорректные параметры CLI: {exc}") from exc
     except cli_engine.CliError as exc:
         raise ToolError(f"{label}: ошибка CLI: {exc}") from exc
-    if _needs_error(result, require_verified=require_verified):
+    if _needs_error(
+            result, require_verified=require_verified,
+            declared_proof=declared_proof):
         raise ToolError(_failure_message(label, result))
     return result
 
@@ -231,6 +238,8 @@ def _result_lines(result: cli_engine.CliRunResult) -> List[str]:
         lines.append(
             f"Ревизия: {result.revision_before or '?'} -> "
             f"{result.revision_after or '?'}")
+    if result.error:
+        lines.append(f"Ошибка: {result.error}")
     for warning in result.warnings:
         lines.append(f"Предупреждение: {warning}")
     lines.append(f"Артефакты: {result.artifacts_dir}")
@@ -375,6 +384,7 @@ def run_macro_file(project_path: str,
         opid=opid,
         allowed_roots=_allowed_write_roots(os.path.dirname(project)),
         artifacts_root=sandbox.output_root(),
+        declared_proof=bool(marker_path or output_path),
     )
     _record_operation(project, "run_macro_file", result)
     copy_state = ""
@@ -444,6 +454,9 @@ def run_project_file(project_path: str,
         expected_text=expected_text,
         allowed_roots=_allowed_write_roots(os.path.dirname(project)),
         artifacts_root=sandbox.output_root(),
+        declared_proof=bool(
+            output_paths or expected_lines is not None
+            or expected_text is not None),
     )
     _record_operation(project, "run_project_file", result)
     copy_state = ""

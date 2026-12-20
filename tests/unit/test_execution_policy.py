@@ -740,14 +740,16 @@ def test_disconnect_keeps_lock_on_shutdown_error(monkeypatch):
     assert "Замок COM-сессии оставлен" in text
 
 
-def test_disconnect_releases_when_no_own_process(monkeypatch):
+def test_disconnect_keeps_lock_when_shutdown_false_without_pid(monkeypatch):
     client = _ShutdownClient(result=False, pid=None)
     _install_disconnect(monkeypatch, client)
 
     text = project_tools.disconnect()
 
-    assert events == ["clear:False", "shutdown", "release"]
-    assert "Сессия завершена" in text
+    assert events == ["clear:False", "shutdown"]
+    assert "Замок COM-сессии оставлен" in text
+    assert "Сессия завершена" not in text
+    assert session.current_client() is None
 
 
 def test_disconnect_reports_release_not_owner(monkeypatch):

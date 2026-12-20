@@ -302,13 +302,17 @@ def _mark_fatal(exc: BaseException) -> None:
 
 
 def _force_rescue() -> str:
-    """Снять зависшую сессию **без COM**: свой процесс по PID и сброс.
+    """Снять зависшую сессию **без COM**: свой процесс по идентичности и сброс.
 
     Спасательный инструмент (`disconnect`) иначе встал бы в очередь за
     зависшим вызовом на единственном COM-потоке и не выполнился бы никогда
     (находка ревью 19.11.2026). COM здесь не трогается: через мёртвый прокси
     любой вызов только добавил бы ожидания. Снимается **свой** процесс
-    (`ownership=OWNED`); чужой или неподтверждённый не трогается.
+    (`ownership=OWNED`) только по зафиксированной идентичности (PID, время
+    создания, путь) через библиотечное `terminate_owned_process`: кэш
+    `session_pid` без проверки текущего процесса не даёт права на
+    `taskkill`, иначе переиспользованный PID убил бы чужое дерево. Чужой
+    или неподтверждённый процесс не трогается.
     """
     global _stuck_call
     from . import session as _session
@@ -325,15 +329,64 @@ def _force_rescue() -> str:
             owned = False
     tail = ""
     if pid and owned:
-        try:
-            import subprocess
+        identity: Any = getattr(client, "session_identity", None)
+        if identity is None:
+            identity = getattr(client, "_session_identity", None)
+        created_at: Optional[float] = None
+        executable = ""
+        identity_pid: Optional[int] = None
+        if isinstance(identity, tuple):
+            pair = cast(Any, identity)
+            if len(pair) >= 2:
+                raw_created: Any = pair[0]
+                raw_exec: Any = pair[1]
+                created_at = (
+                    float(raw_created) if raw_created is not None else None)
+                executable = str(raw_exec) if raw_exec else ""
+            elif len(pair) == 1:
+                raw_created = pair[0]
+                created_at = (
+                    float(raw_created) if raw_created is not None else None)
+        elif identity is not None:
+            obj: Any = identity
+            raw_created = getattr(obj, "created_at", None)
+            created_at = (
+                float(raw_created) if raw_created is not None else None)
+            raw_exec = getattr(obj, "executable", "")
+            executable = str(raw_exec) if raw_exec else ""
+            raw_pid = getattr(obj, "pid", None)
+            if raw_pid is not None:
+                identity_pid = int(raw_pid)
+        proven = (created_at is not None or bool(executable))
+        if identity_pid is not None:
+            try:
+                if int(identity_pid) != int(pid):
+                    proven = False
+            except (TypeError, ValueError):
+                proven = False
+        if not proven:
+            tail = (f" Процесс PID {pid} не снят: идентичность процесса "
+                    "не подтверждена, чужой процесс не трогается.")
+        else:
+            try:
+                from simintech_api.utils import processes as _processes
 
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=10)
-            tail = f" Процесс PID {pid} снят."
-        except Exception as exc:                               # noqa: BLE001
-            tail = (f" Процесс PID {pid} снять не удалось "
-                    f"({type(exc).__name__}: {exc}); снимите его вручную.")
+                confirmed = bool(_processes.terminate_owned_process(
+                    int(pid), created_at, str(executable),
+                    timeout_s=5.0, exit_code=1))
+            except Exception as exc:                           # noqa: BLE001
+                confirmed = False
+                tail = (f" Процесс PID {pid} снять не удалось "
+                        f"({type(exc).__name__}: {exc}); проверьте "
+                        "идентичность и снимите его вручную.")
+            else:
+                if confirmed:
+                    tail = f" Процесс PID {pid} снят."
+                else:
+                    tail = (f" Процесс PID {pid} не снят: текущая "
+                            "идентичность процесса не совпала с "
+                            "зафиксированной (PID мог быть переиспользован); "
+                            "чужой процесс не тронут.")
     elif pid:
         tail = (f" Процесс PID {pid} не снят: владение не подтверждено, "
                 f"чужой процесс не трогается.")

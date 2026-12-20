@@ -294,6 +294,32 @@ async def test_disconnect_warns_when_process_stays_alive(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_disconnect_shutdown_false_without_pid_keeps_lock(monkeypatch):
+    """False при неизвестном PID - тоже недоказанная очистка (fail-closed).
+
+    Раньше ветка `else` считала отсутствие PID подтверждением очистки,
+    сообщала «Сессия завершена» и отпускала legacy-замок, пока библиотечная
+    аренда профиля оставалась удержанной.
+    """
+    client = _OwnedClientStub(pid=None, shutdown_result=False)
+    monkeypatch.setattr(session, "_project", None)
+    monkeypatch.setattr(session, "_pack", None)
+    monkeypatch.setattr(session, "_client", client)
+    released = []
+    monkeypatch.setattr(
+        session, "release_com_lock",
+        lambda: released.append("release") or "released")
+
+    text = _text(await mcp.call_tool("disconnect", {}))
+
+    assert client.shutdown_called
+    assert released == []
+    assert "Замок COM-сессии оставлен" in text
+    assert "Сессия завершена" not in text
+    assert "очистка не подтверждена" in text.lower()
+
+
+@pytest.mark.anyio
 async def test_disconnect_without_session_is_noop(monkeypatch):
     """Нечего сбрасывать — сообщение «без изменений», а не вид действия."""
 
@@ -839,6 +865,81 @@ def test_drop_dead_session_releases_library_lease_for_reconnect(monkeypatch):
     assert state.held is True, "аренда снова у нового клиента"
     assert state.busy_errors == 0
     assert made == [first, second]
+
+
+def test_drop_dead_session_shuts_down_task6_lease_client(monkeypatch):
+    """Мёртвый прокси с живым OWNED-процессом закрывается через `shutdown`.
+
+    `disconnect()` библиотеки намеренно не отпускает аренду, пока жив
+    собственный процесс; забытый клиент не смог бы его завершить, и новый
+    `connect()` получил бы `ProfileBusyError` на свой же PID.
+    """
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+    first = session.ensure_client()
+    events = {"shutdown": 0, "disconnect": 0}
+    first.process_alive = True
+
+    def disconnect_task6(self):
+        self.disconnect_calls += 1
+        events["disconnect"] += 1
+        if self.process_alive:
+            return
+        state.held = False
+
+    def shutdown_task6(self):
+        events["shutdown"] += 1
+        self.shutdown_called = True
+        self.process_alive = False
+        state.held = False
+        return True
+
+    first.disconnect = disconnect_task6.__get__(first)
+    first.shutdown = shutdown_task6.__get__(first)
+    first.get_process_id = lambda: (_ for _ in ()).throw(
+        ComConnectionError("COM-сервер не отвечает"))
+
+    second = session.ensure_client()
+
+    assert events["shutdown"] == 1
+    assert second is not first
+    assert state.held is True, "аренда снова у нового клиента"
+    assert state.busy_errors == 0
+    assert made == [first, second]
+
+
+def test_drop_dead_session_keeps_lease_when_shutdown_unconfirmed(
+        monkeypatch):
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+    first = session.ensure_client()
+    first.process_alive = True
+
+    def disconnect_task6(self):
+        self.disconnect_calls += 1
+        if self.process_alive:
+            return
+        state.held = False
+
+    def shutdown_task6(self):
+        self.shutdown_called = True
+        return False
+
+    first.disconnect = disconnect_task6.__get__(first)
+    first.shutdown = shutdown_task6.__get__(first)
+    first.get_process_id = lambda: (_ for _ in ()).throw(
+        ComConnectionError("COM-сервер не отвечает"))
+
+    with pytest.raises(ToolError) as excinfo:
+        session.ensure_client()
+
+    assert "занята" in str(excinfo.value)
+    assert state.held is True
+    assert state.busy_errors == 1
+    assert made[0] is first
+    assert session.current_client() is None
 
 
 def test_clear_client_and_reset_session_release_lease_rules(monkeypatch):

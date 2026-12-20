@@ -570,6 +570,65 @@ async def test_run_project_file_crash_timeout_and_bad_end_time(
 
 
 @pytest.mark.anyio
+async def test_run_project_file_expected_lines_mismatch_is_tool_error(
+        tmp_path, results_dir, fake_engine):
+    project = _make_project(tmp_path)
+
+    def behaviour(cmd, timeout, kwargs):
+        cwd = Path(kwargs.get("cwd"))
+        (cwd / "out.txt").write_text("0 1\n10 2\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    fake_engine["behaviour"] = behaviour
+    error = await _call_error("run_project_file", {
+        "project_path": str(project), "end_time": 10,
+        "output_paths": ["out.txt"],
+        "expected_lines": ["0 1", "10 3"],
+    })
+    assert "не совпадают" in error
+    assert "unverified" in error
+
+
+@pytest.mark.anyio
+async def test_run_project_file_source_change_partial_is_tool_error(
+        tmp_path, results_dir, fake_engine):
+    project = _make_project(tmp_path)
+    sidecar = project.parent / "model.mgr"
+    sidecar.write_text("original", encoding="utf-8")
+
+    def behaviour(cmd, timeout, kwargs):
+        cwd = Path(kwargs.get("cwd"))
+        (cwd / "out.txt").write_text("0 1\n10 2\n", encoding="utf-8")
+        sidecar.write_text("changed", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    fake_engine["behaviour"] = behaviour
+    error = await _call_error("run_project_file", {
+        "project_path": str(project), "end_time": 10,
+        "output_paths": ["out.txt"],
+        "expected_lines": ["0 1", "10 2"],
+    })
+    assert "partial" in error
+    assert "изменил" in error or "зависимост" in error
+
+
+@pytest.mark.anyio
+async def test_run_macro_file_missing_declared_output_is_tool_error(
+        tmp_path, results_dir, fake_engine):
+    project = _make_project(tmp_path)
+    fake_engine["behaviour"] = lambda cmd, timeout, kw: (
+        subprocess.CompletedProcess(cmd, 0, b"", b""))
+
+    error = await _call_error("run_macro_file", {
+        "project_path": str(project),
+        "macro_text": "initialization\nend;",
+        "output_path": "out.xprt",
+    })
+    assert "out.xprt" in error or "не найден" in error.lower()
+    assert "unverified" in error or "failed" in error
+
+
+@pytest.mark.anyio
 async def test_keep_copy_and_no_real_mmain_used(
         tmp_path, results_dir, fake_engine):
     project = _make_project(tmp_path)
