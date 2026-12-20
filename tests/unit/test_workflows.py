@@ -822,3 +822,301 @@ def test_simulate_reports_missing_diagnostics(monkeypatch, tmp_path):
     assert "WARNING: диагностика шага" in text
     assert "файла нет" in text
     assert "solver: " not in text
+
+
+def _terminal_listing():
+    return ("Блоки:\n"
+            "  main [Субмодель] (id=1)\n"
+            "  t [Порт входа] (id=2)")
+
+
+def test_build_model_auto_terminal_with_explicit_main(monkeypatch):
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", _terminal_listing())
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "connect", "соединено")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals",
+           "Терминальные блоки: размещено 1.")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    text = workflows.build_model(
+        spec=ModelSpec(
+            blocks=[
+                BlockSpec(name="main", type="Субмодель",
+                          points=[(0.0, 0.0)]),
+                BlockSpec(name="t", type="Порт входа"),
+            ],
+            wires=[WireSpec(src="t:out:0", dst="main:in:0")],
+        ),
+        layout=True,
+    )
+
+    names = [c[0] for c in calls]
+    assert names.index("place_spec_terminals") < names.index("connect")
+    layout = [c for c in calls if c[0] == "layout_place"]
+    assert layout and layout[0][2].get("normalize_only") is True
+    placed = [c for c in calls if c[0] == "place_spec_terminals"]
+    assert placed and placed[0][2].get("include_top") is True
+    assert "Терминальные блоки" in text
+
+
+def test_build_model_auto_terminal_without_wire_refuses_before_import(
+        monkeypatch):
+    called = []
+    monkeypatch.setattr(
+        workflows, "create_project",
+        lambda *args, **kwargs: called.append("create") or "проект создан")
+
+    with pytest.raises(ToolError, match="t"):
+        workflows.build_model(
+            spec=ModelSpec(
+                blocks=[
+                    BlockSpec(name="main", type="Субмодель",
+                              points=[(0.0, 0.0)]),
+                    BlockSpec(name="t", type="Порт входа"),
+                ],
+                wires=[],
+            ),
+            layout=True,
+        )
+    assert called == [], "ошибка терминала должна отказывать до импорта"
+
+
+def test_build_model_layout_false_places_terminals(monkeypatch):
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", _terminal_listing())
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "connect", "соединено")
+    _patch(monkeypatch, calls, "place_spec_terminals",
+           "Терминальные блоки: размещено 1.")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    workflows.build_model(
+        spec=ModelSpec(
+            blocks=[
+                BlockSpec(name="main", type="Субмодель"),
+                BlockSpec(name="t", type="Порт входа"),
+            ],
+            wires=[WireSpec(src="t:out:0", dst="main:in:0")],
+        ),
+        layout=False,
+    )
+
+    names = [c[0] for c in calls]
+    assert "place_spec_terminals" in names
+    assert "layout_place" not in names
+
+
+def test_build_model_full_layout_skips_static_top_terminals(monkeypatch):
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", _terminal_listing())
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "connect", "соединено")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    workflows.build_model(
+        spec=ModelSpec(
+            blocks=[
+                BlockSpec(name="main", type="Субмодель"),
+                BlockSpec(name="t", type="Порт входа"),
+            ],
+            wires=[WireSpec(src="t:out:0", dst="main:in:0")],
+        ),
+        layout=True,
+    )
+
+    names = [c[0] for c in calls]
+    assert "place_spec_terminals" not in names
+    layout = [c for c in calls if c[0] == "layout_place"]
+    assert layout and not layout[0][2].get("normalize_only")
+
+
+def test_build_model_terminal_plan_failure_stops_before_connect(monkeypatch):
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", _terminal_listing())
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "connect", "соединено")
+
+    def fail_place(*args, **kwargs):
+        calls.append(("place_spec_terminals", args, kwargs))
+        raise ToolError("терминал t: конфликт")
+
+    monkeypatch.setattr(workflows, "place_spec_terminals", fail_place)
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    with pytest.raises(ToolError, match="конфликт"):
+        workflows.build_model(
+            spec=ModelSpec(
+                blocks=[
+                    BlockSpec(name="main", type="Субмодель",
+                              points=[(0.0, 0.0)]),
+                    BlockSpec(name="t", type="Порт входа"),
+                ],
+                wires=[WireSpec(src="t:out:0", dst="main:in:0")],
+            ),
+            layout=True,
+        )
+    assert not [c for c in calls if c[0] == "connect"]
+
+
+def test_build_model_nested_auto_called_with_explicit_nested_points(
+        monkeypatch):
+    nested = ModelSpec(
+        blocks=[
+            BlockSpec(name="g", type="Усилитель",
+                      points=[(100.0, 50.0)]),
+            BlockSpec(name="out_0", type="Порт выхода"),
+        ],
+        wires=[WireSpec(src="g:out:0", dst="out_0:in:0")],
+    )
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks",
+           "Блоки:\n  sub [Субмодель] (id=1)")
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals",
+           "Терминальные блоки: размещено 1.")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=nested),
+    ])
+    workflows.build_model(spec=spec, layout=True)
+
+    placed = [c for c in calls if c[0] == "place_spec_terminals"]
+    assert placed, "вложенный терминал с явными points уровня обрабатывается"
+    assert placed[0][2].get("include_top") is False
+    assert placed[0][2].get("active_paths") == {("sub",)}
+
+
+def test_build_model_nested_without_points_not_auto_aligned(monkeypatch):
+    nested = ModelSpec(
+        blocks=[
+            BlockSpec(name="g", type="Усилитель"),
+            BlockSpec(name="out_0", type="Порт выхода"),
+        ],
+        wires=[WireSpec(src="g:out:0", dst="out_0:in:0")],
+    )
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks",
+           "Блоки:\n  sub [Субмодель] (id=1)")
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=nested),
+    ])
+    workflows.build_model(spec=spec, layout=True)
+
+    assert "place_spec_terminals" not in [c[0] for c in calls]
+
+
+def test_build_model_full_layout_nested_unconnected_terminal_allowed(
+        monkeypatch):
+    nested = ModelSpec(blocks=[
+        BlockSpec(name="t", type="Порт входа"),
+    ], wires=[])
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks",
+           "Блоки:\n  sub [Субмодель] (id=1)")
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=nested),
+    ])
+    workflows.build_model(spec=spec, layout=True)
+
+    assert "place_spec_terminals" not in [c[0] for c in calls]
+
+
+def test_build_model_full_layout_keeps_unconnected_terminal(monkeypatch):
+    """Без явных points (в т.ч. SystemSpec) висячий терминал не отвергается."""
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", _terminal_listing())
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    workflows.build_model(
+        spec=ModelSpec(blocks=[
+            BlockSpec(name="main", type="Субмодель"),
+            BlockSpec(name="t", type="Порт входа"),
+        ], wires=[]),
+        layout=True,
+    )
+
+    names = [c[0] for c in calls]
+    assert "place_spec_terminals" not in names
+    layout = [c for c in calls if c[0] == "layout_place"]
+    assert layout and not layout[0][2].get("normalize_only")
+
+
+def test_build_model_explicit_terminal_kept_with_auto_terminal(monkeypatch):
+    calls = []
+    listing = ("Блоки:\n"
+               "  main [Субмодель] (id=1)\n"
+               "  t0 [Порт входа] (id=2)\n"
+               "  t1 [Порт входа] (id=3)")
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks", listing)
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "connect", "соединено")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals",
+           "Терминальные блоки: размещено 1.")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    workflows.build_model(
+        spec=ModelSpec(
+            blocks=[
+                BlockSpec(name="main", type="Субмодель",
+                          points=[(0.0, 0.0)]),
+                BlockSpec(name="t0", type="Порт входа",
+                          points=[(50.0, 50.0)]),
+                BlockSpec(name="t1", type="Порт входа"),
+            ],
+            wires=[
+                WireSpec(src="t0:out:0", dst="main:in:1"),
+                WireSpec(src="t1:out:0", dst="main:in:0"),
+            ],
+        ),
+        layout=True,
+    )
+
+    placed = [c for c in calls if c[0] == "place_spec_terminals"]
+    assert placed and placed[0][2].get("include_top") is True
+    layout = [c for c in calls if c[0] == "layout_place"]
+    assert layout and layout[0][2].get("normalize_only") is True
