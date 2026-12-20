@@ -919,6 +919,14 @@ def _variant_mode_block(
                 f"режим исполнения недоступен: {mode_error}")
         return None, None
     if variant.backend == route_manifest.BACKEND_COM:
+        # doctor(connect=True) исполняется как пассивный вход с внутренней
+        # проверкой политики, поэтому в auto отказ приходит до тела как
+        # route_unverified_by_mode, а не com_forbidden_by_mode.
+        if (_mode_value(policy) == "auto"
+                and variant.id == "doctor:active"
+                and variant.status != route_manifest.STATUS_VERIFIED):
+            return ("route_unverified_by_mode",
+                    _unverified_auto_reason(variant))
         info = policy.com_refusal(
             variant.id,
             "маршрут требует COM; живая Windows-проба P12 не выполнялась")

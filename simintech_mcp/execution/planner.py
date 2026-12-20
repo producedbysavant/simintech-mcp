@@ -199,11 +199,14 @@ def plan_tool(tool: str, args: Sequence[Any] = (),
             tool, args, options)
     if tool == "doctor":
         # Оба варианта doctor проходят как пассивный вход: активная проба
-        # сама проверяет политику и в строгом режиме даёт [BLOCKED] com без
-        # подключения; статус варианта при этом остаётся честным.
+        # сама проверяет политику и в строгом cli/file даёт [BLOCKED] com
+        # без подключения; в auto unverified статус отказывает до тела.
+        variant = route_manifest.resolve_variant(tool, args, options)
+        suffix = (variant.id.split(":", 1)[-1]
+                  if variant is not None else "passive")
         return _with_manifest(
             RoutePlan(tool=tool, kind=RouteKind.PASSIVE,
-                      variant="passive_doctor"),
+                      variant=suffix),
             tool, args, options)
     if tool == "load_model":
         path = _path_argument(args, options)

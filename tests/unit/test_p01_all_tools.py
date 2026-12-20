@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from typing import Any, Dict, List
 
 import pytest
@@ -37,12 +38,24 @@ STRICT_MODES = [
     pytest.param("", "1", id="no-com"),
 ]
 
+EXTERNAL_SUBMODEL_XPRT = (
+    "<Header><project><page>\n"
+    "  <object>\n"
+    "    <name>`U`</name>\n"
+    "    <class_name>`ЭЦД2 - Источник напряжения`</class_name>\n"
+    "    <obj_type>`102`</obj_type>\n"
+    "    <filename>`ecd/ist/x.prt`</filename>\n"
+    "    <ports><port><name>`us`</name><mode>`0`</mode></port></ports>\n"
+    "  </object>\n"
+    "</page></project></Header>"
+)
+
 #: Заморозка поверхности и отчёта на ревизии Task 7.
 BASELINE_CAPABILITIES = {
     "schema": "simintech-capabilities/1",
     "tools": 81,
-    "routes": 86,
-    "statuses": {"verified": 17, "unverified": 69, "unsupported": 0},
+    "routes": 87,
+    "statuses": {"verified": 18, "unverified": 69, "unsupported": 0},
     "decorators": {"com_threaded": 59, "plain_tool": 15,
                    "workflow_tool": 7},
     "operations": 26,
@@ -80,7 +93,7 @@ BASELINE_RESPONSES = {
     "resource_blocks_must": ["COM запрещён", "load_model"],
     "resource_capabilities_must": [
         "simintech-capabilities/1", "Режим исполнения: file",
-        "tools (инструменты, 81)", "routes (маршруты, 86)",
+        "tools (инструменты, 81)", "routes (маршруты, 87)",
     ],
     "resource_skills_must": ["sample-skill"],
 }
@@ -230,7 +243,7 @@ async def test_strict_discovery_and_resources_leave_zero_forbidden_calls(
     caps_data = json.loads(resources_text["caps_json"])
     assert caps_data["schema"] == "simintech-capabilities/1"
     assert len(caps_data["tools"]) == 81
-    assert len(caps_data["routes"]) == 86
+    assert len(caps_data["routes"]) == 87
     assert "sample-skill" in resources_text["skills"]
     assert tools_count(await all_tools()) == 81
     assert guard.violations == []
@@ -293,6 +306,26 @@ async def test_strict_variant_routes_refuse_or_stay_file(
         submodel.inspect_submodel(model_ref="missing", address="S")
     assert not isinstance(sub_snapshot.value, execution.PolicyRefusal)
 
+    bad_path = tmp_path / "sub.txt"
+    bad_path.write_text("x", encoding="utf-8")
+    with pytest.raises(ToolError) as sub_bad:
+        submodel.inspect_submodel(path=str(bad_path))
+    assert not isinstance(sub_bad.value, execution.PolicyRefusal)
+    assert "ожидается .prt, .xprt или .xml" in str(sub_bad.value)
+
+    # Внешняя библиотечная субмодель снимка требует COM: политика отказывает
+    # до обработчика, guard не видит ни session.ensure_client, ни COM.
+    from simintech_mcp import model_store
+    model_store.clear()
+    (tmp_path / "external.xprt").write_text(
+        EXTERNAL_SUBMODEL_XPRT, encoding="utf-8")
+    loaded_ext = json.loads(model_ir.load_model(path="external.xprt"))
+    with pytest.raises(execution.PolicyRefusal) as lib_error:
+        submodel.inspect_submodel(
+            model_ref=loaded_ext["model_ref"], address="main::U")
+    assert lib_error.value.code == "com_forbidden_by_mode"
+    model_store.clear()
+
     from simintech_mcp.tools import cli_ops
     if mode == "file":
         with pytest.raises(execution.PolicyRefusal) as cli_err:
@@ -317,6 +350,40 @@ async def test_strict_variant_routes_refuse_or_stay_file(
     _expected_counters(guard, {"find_mmain": 1 if mode == "auto" else 2})
 
 
+def test_library_submodel_runs_on_com_executor_in_com_mode(
+        monkeypatch, tmp_path):
+    _set_env(monkeypatch, "com", "")
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+    install = tmp_path / "install"
+    target = install / "bin" / "include_mvtu" / "ecd" / "ist" / "x.prt"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"prt")
+    monkeypatch.setenv("SIMINTECH_PATH", str(install))
+    (tmp_path / "external.xprt").write_text(
+        EXTERNAL_SUBMODEL_XPRT, encoding="utf-8")
+    from simintech_mcp import model_store
+    from simintech_mcp.tools import model_ir, submodel
+
+    model_store.clear()
+    loaded = json.loads(model_ir.load_model(path="external.xprt"))
+    threads: List[str] = []
+
+    def fake_ensure_client() -> Any:
+        threads.append(threading.current_thread().name)
+        raise RuntimeError("COM остановлен в тесте")
+
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "opened_from", lambda: None)
+    monkeypatch.setattr(session, "ensure_client", fake_ensure_client)
+
+    with pytest.raises(ToolError):
+        submodel.inspect_submodel(
+            model_ref=loaded["model_ref"], address="main::U")
+    model_store.clear()
+    assert threads
+    assert threads[0].startswith("simintech-com")
+
+
 def test_strict_report_routes_match_runtime_modes():
     for backend, no_com in (("cli", ""), ("file", ""), ("auto", ""),
                             ("", "1")):
@@ -328,7 +395,7 @@ def test_strict_report_routes_match_runtime_modes():
         policy = execution.parse_policy(env)
         data = caps.capabilities_structure(
             policy.capability_context(), mode=policy)
-        assert data["summary"]["available_now"] < 86
+        assert data["summary"]["available_now"] < 87
         for route in data["routes"].values():
             if route["backend"] == "com_live":
                 assert not route["available_now"], route["id"]

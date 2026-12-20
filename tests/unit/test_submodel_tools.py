@@ -214,6 +214,17 @@ async def test_inspect_file_requires_absolute_path(tmp_path):
     assert "абсолютный" in str(exc.value)
 
 
+@pytest.mark.anyio
+async def test_inspect_unknown_extension_refused_before_read(tmp_path):
+    """Неподдерживаемое расширение отвергается до чтения файла и COM."""
+    target = tmp_path / "sub.txt"
+    target.write_text("not a model", encoding="utf-8")
+    with pytest.raises(Exception) as exc:
+        await mcp.call_tool("inspect_submodel", {"path": str(target)})
+    text = str(exc.value)
+    assert "ожидается .prt, .xprt или .xml" in text
+
+
 def _external_with_file(tmp_path, monkeypatch):
     """Внешняя субмодель, чей файл существует в подставной поставке."""
     target = tmp_path / "bin" / "include_mvtu" / "ecd" / "ist" / "x.prt"

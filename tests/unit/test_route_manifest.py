@@ -44,7 +44,8 @@ REQUIRED_VARIANTS = {
     "load_model:file_path", "load_model:live_project",
     "doctor:passive", "doctor:active",
     "inspect_submodel:snapshot", "inspect_submodel:library",
-    "inspect_submodel:file_xprt", "inspect_submodel:file_prt",
+    "inspect_submodel:file_xprt", "inspect_submodel:file_invalid",
+    "inspect_submodel:file_prt",
     "project_network_role:file",
     "convert_project:cli", "run_macro_file:cli", "run_project_file:cli",
     "build_model:live_project", "simulate:live_project",
@@ -58,6 +59,36 @@ OLD_OPERATION_FIELDS = {
     "script_budget_chars", "needs_license", "com_only_reason",
     "limitations", "cli_supported", "cli_block_reasons",
 }
+
+INNER_SUBMODEL_XPRT = (
+    "<Header><project><page>\n"
+    "  <object>\n"
+    "    <name>`SM`</name>\n"
+    "    <class_name>`ЭП - ИНВ - Инвертор`</class_name>\n"
+    "    <obj_type>`102`</obj_type>\n"
+    "    <ports><port><name>`PWM`</name><mode>`0`</mode></port></ports>\n"
+    "    <page>\n"
+    "      <object><name>`G`</name><class_name>`Усилитель`</class_name>\n"
+    "        <obj_type>`100`</obj_type>\n"
+    "        <ports><port><name>`outport`</name><mode>`1`</mode></port>\n"
+    "          <port><name>`inport`</name><mode>`0`</mode></port></ports>\n"
+    "      </object>\n"
+    "    </page>\n"
+    "  </object>\n"
+    "</page></project></Header>"
+)
+
+EXTERNAL_SUBMODEL_XPRT = (
+    "<Header><project><page>\n"
+    "  <object>\n"
+    "    <name>`U`</name>\n"
+    "    <class_name>`ЭЦД2 - Источник напряжения`</class_name>\n"
+    "    <obj_type>`102`</obj_type>\n"
+    "    <filename>`ecd/ist/x.prt`</filename>\n"
+    "    <ports><port><name>`us`</name><mode>`0`</mode></port></ports>\n"
+    "  </object>\n"
+    "</page></project></Header>"
+)
 
 
 @pytest.mark.anyio
@@ -124,8 +155,8 @@ def test_manifest_variants_and_statuses_are_consistent():
             assert set(variant.required_contexts) <= set(
                 rm.REQUIRED_CONTEXTS)
             statuses[variant.status] += 1
-    assert len(seen_ids) == 86
-    assert statuses == {"verified": 17, "unverified": 69, "unsupported": 0}
+    assert len(seen_ids) == 87
+    assert statuses == {"verified": 18, "unverified": 69, "unsupported": 0}
 
 
 def test_statuses_are_not_inflated():
@@ -187,6 +218,9 @@ def test_required_contexts_and_variants_selection():
         "inspect_submodel", kwargs={"path": "C:/x/sub.prt"}).id \
         == "inspect_submodel:file_prt"
     assert rm.resolve_variant(
+        "inspect_submodel", kwargs={"path": "C:/x/sub.txt"}).id \
+        == "inspect_submodel:file_invalid"
+    assert rm.resolve_variant(
         "inspect_submodel",
         kwargs={"model_ref": "r", "address": "S"}).id \
         == "inspect_submodel:snapshot"
@@ -206,6 +240,10 @@ def test_planner_kinds_follow_manifest_variants(tmp_path):
         "inspect_submodel", kwargs={"path": xprt}).kind is planner.RouteKind.FILE
     assert planner.plan_tool(
         "inspect_submodel", kwargs={"path": prt}).kind is planner.RouteKind.COM
+    invalid_plan = planner.plan_tool(
+        "inspect_submodel", kwargs={"path": str(tmp_path / "sub.txt")})
+    assert invalid_plan.kind is planner.RouteKind.FILE
+    assert invalid_plan.route_id == "inspect_submodel:file_invalid"
     assert planner.plan_tool(
         "inspect_submodel",
         kwargs={"model_ref": "r", "address": "S"}).kind is planner.RouteKind.FILE
@@ -215,6 +253,88 @@ def test_planner_kinds_follow_manifest_variants(tmp_path):
         "convert_project").status == "unverified"
     assert planner.plan_tool("help_text").status == "verified"
     assert planner.plan_tool("status").status == "verified"
+
+
+def test_inspect_submodel_snapshot_vs_library_and_file_invalid(
+        monkeypatch, tmp_path):
+    from simintech_mcp import model_store
+    from simintech_mcp.execution import planner
+    from simintech_mcp.tools import model_ir, submodel
+
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setenv("SIMINTECH_MCP_BACKEND", "file")
+    model_store.clear()
+    try:
+        (tmp_path / "inner.xprt").write_text(
+            INNER_SUBMODEL_XPRT, encoding="utf-8")
+        loaded = json.loads(model_ir.load_model(path="inner.xprt"))
+        internal_ref = loaded["model_ref"]
+        internal = rm.resolve_variant(
+            "inspect_submodel",
+            kwargs={"model_ref": internal_ref, "address": "main::SM"})
+        assert internal.id == "inspect_submodel:snapshot"
+        internal_plan = planner.plan_tool(
+            "inspect_submodel",
+            kwargs={"model_ref": internal_ref, "address": "main::SM"})
+        assert internal_plan.kind is planner.RouteKind.FILE
+        assert internal_plan.status == "verified"
+        assert internal_plan.route_id == "inspect_submodel:snapshot"
+
+        (tmp_path / "external.xprt").write_text(
+            EXTERNAL_SUBMODEL_XPRT, encoding="utf-8")
+        loaded_ext = json.loads(model_ir.load_model(path="external.xprt"))
+        external_ref = loaded_ext["model_ref"]
+        library = rm.resolve_variant(
+            "inspect_submodel",
+            kwargs={"model_ref": external_ref, "address": "main::U"})
+        assert library.id == "inspect_submodel:library"
+        library_plan = planner.plan_tool(
+            "inspect_submodel",
+            kwargs={"model_ref": external_ref, "address": "main::U"})
+        assert library_plan.kind is planner.RouteKind.COM
+        assert library_plan.status == "unverified"
+        assert library_plan.variant == "library"
+        assert library_plan.route_id == "inspect_submodel:library"
+
+        bad_ext = tmp_path / "sub.txt"
+        bad_ext.write_text("x", encoding="utf-8")
+        invalid = rm.resolve_variant(
+            "inspect_submodel", kwargs={"path": str(bad_ext)})
+        assert invalid.id == "inspect_submodel:file_invalid"
+        with pytest.raises(ToolError) as exc:
+            submodel.inspect_submodel(path=str(bad_ext))
+        assert not isinstance(exc.value, execution.PolicyRefusal)
+        assert "ожидается .prt, .xprt или .xml" in str(exc.value)
+    finally:
+        model_store.clear()
+
+
+def test_doctor_active_auto_report_and_planner_agree():
+    from simintech_mcp.execution import planner
+
+    auto = execution.parse_policy({execution.BACKEND_ENV: "auto"})
+    report = caps.capabilities_structure(
+        auto.capability_context(), mode=auto)
+    route = report["routes"]["doctor:active"]
+    plan = planner.plan_tool("doctor", kwargs={"connect": True})
+    assert plan.kind is planner.RouteKind.PASSIVE
+    assert plan.route_id == "doctor:active"
+    assert plan.variant == "active"
+    assert plan.status == "unverified"
+    with pytest.raises(execution.PolicyRefusal) as exc:
+        execution.enforce_plan(plan, auto)
+    assert exc.value.code == route["blocked_by_mode_code"] == \
+        "route_unverified_by_mode"
+
+    for mode in ("cli", "file"):
+        policy = execution.parse_policy({execution.BACKEND_ENV: mode})
+        data = caps.capabilities_structure(
+            policy.capability_context(), mode=policy)
+        assert data["routes"]["doctor:active"]["blocked_by_mode_code"] == \
+            "com_forbidden_by_mode"
+        assert planner.plan_tool(
+            "doctor", kwargs={"connect": True}).kind is \
+            planner.RouteKind.PASSIVE
 
 
 def test_legacy_26_operation_keys_have_explicit_mapping():
@@ -256,13 +376,13 @@ def test_capabilities_structure_sections_and_counts():
     assert REQUIRED_SECTIONS <= set(data)
     assert data["schema"] == caps.REPORT_SCHEMA
     assert data["summary"]["tools"] == 81
-    assert data["summary"]["routes"] == 86
+    assert data["summary"]["routes"] == 87
     assert data["summary"]["statuses"] == {
-        "verified": 17, "unverified": 69, "unsupported": 0}
+        "verified": 18, "unverified": 69, "unsupported": 0}
     assert data["summary"]["decorators"] == {
         "com_threaded": 59, "plain_tool": 15, "workflow_tool": 7}
     assert len(data["tools"]) == 81
-    assert len(data["routes"]) == 86
+    assert len(data["routes"]) == 87
     assert len(data["aliases"]) == 26
     assert len(data["operations"]) == 26
     assert data["aliases"]["screenshot"] == ["save_screenshot"]
@@ -330,7 +450,7 @@ def test_report_text_json_structure_are_consistent():
     for needle in (
         "simintech-capabilities/1", "Режим исполнения:", "2.26.6.23",
         "convert_project", "live+dirty", "tools (инструменты, 81)",
-        "routes (маршруты, 86)", "aliases (алиасы операций, 26)",
+        "routes (маршруты, 87)", "aliases (алиасы операций, 26)",
         "operations (операции, 26)", "load_model:file_path",
         "doctor:active", "inspect_submodel:file_xprt",
     ):
@@ -345,8 +465,12 @@ def test_report_blocked_by_mode_separate_from_unsupported(mode):
     for route in data["routes"].values():
         if route["backend"] == "com_live":
             assert route["blocked_by_mode"], route["id"]
-            assert route["blocked_by_mode_code"] in {
-                "com_forbidden_by_mode", "mode_config_error"}, route["id"]
+            if mode == "auto" and route["id"] == "doctor:active":
+                assert route["blocked_by_mode_code"] == \
+                    "route_unverified_by_mode", route["id"]
+            else:
+                assert route["blocked_by_mode_code"] in {
+                    "com_forbidden_by_mode", "mode_config_error"}, route["id"]
             assert route["available_now"] is False, route["id"]
         elif route["backend"] == "cli_headless":
             if mode == "file":

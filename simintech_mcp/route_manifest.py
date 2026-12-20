@@ -1371,18 +1371,16 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
                     "l_from_snapshot; P01"
                 ),
                 limitations=(
-                    (
-                        "внешняя библиотечная субмодель .prt требует COM и "
-                        "блокируется режимом"
-                    ),
                     "снимок должен быть свежим",
+                    "внешняя библиотечная субмодель выбирает вариант library",
                 ),
                 required_contexts=(),
             ),
             RouteVariant(
                 id="inspect_submodel:library",
                 condition=(
-                    "model_ref + address: внешняя библиотечная субмодель с " "filename"
+                    "model_ref + address: внешняя библиотечная субмодель с "
+                    "filename (файл поставки, .prt через COM)"
                 ),
                 backend="com_live",
                 status="unverified",
@@ -1408,7 +1406,7 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
             ),
             RouteVariant(
                 id="inspect_submodel:file_xprt",
-                condition="path .xprt/.xml (иное расширение отвергается до чтения)",
+                condition="path .xprt/.xml: чтение напрямую без COM",
                 backend="file_only",
                 status="verified",
                 evidence=(
@@ -1417,6 +1415,20 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
                 ),
                 limitations=(
                     "путь должен быть абсолютным; файл читается напрямую без COM",
+                ),
+                required_contexts=(),
+            ),
+            RouteVariant(
+                id="inspect_submodel:file_invalid",
+                condition="path с другим расширением: отказ до чтения",
+                backend="file_only",
+                status="verified",
+                evidence=(
+                    "tests/unit/test_submodel_tools.py::test_inspect_unknown_extens"
+                    "ion_refused_before_read; P01"
+                ),
+                limitations=(
+                    "ожидается .prt, .xprt или .xml; файл не открывается",
                 ),
                 required_contexts=(),
             ),
@@ -2812,6 +2824,46 @@ def legacy_operation_status(operation: str) -> str:
     return STATUS_UNVERIFIED
 
 
+def _inspect_submodel_suffix(model_ref: str, address: str,
+                             path: str) -> str:
+    """Классифицировать маршрут ``inspect_submodel`` по args и снимку.
+
+    ``.xprt``/``.xml`` читаются файлом, ``.prt`` требует COM, прочее
+    расширение отвергается до чтения. В режиме снимка внутренняя субмодель
+    (есть контейнер) идёт файловым вариантом ``snapshot``, внешняя
+    библиотечная с ``filename`` - вариантом ``library`` (COM, unverified).
+    Неизвестный или устаревший снимок и неверный адрес классифицируются как
+    ``snapshot``: обработчик откажет до COM и чтения файла.
+    """
+    if path:
+        suffix = os.path.splitext(path.strip())[1].lower()
+        if suffix in (".xprt", ".xml"):
+            return "file_xprt"
+        if suffix == ".prt":
+            return "file_prt"
+        return "file_invalid"
+    if not (model_ref and address):
+        return "snapshot"
+    try:
+        from . import model_store
+        from simintech_api.model_ir import ObjectKind
+
+        snapshot = model_store.get(model_ref)
+    except Exception:  # noqa: BLE001 - отказ обработчика до COM/файла
+        return "snapshot"
+    obj = snapshot.model.object_by_address(address)
+    if obj is None or obj.kind is not ObjectKind.SUBMODEL:
+        return "snapshot"
+    container = next(
+        (item for item in snapshot.model.containers
+         if item.parent_object_id == obj.id), None)
+    if container is not None:
+        return "snapshot"
+    if not obj.filename:
+        return "snapshot"
+    return "library"
+
+
 def _arg(
     args: Sequence[Any],
     kwargs: Mapping[str, Any],
@@ -2854,19 +2906,12 @@ def resolve_variant(
         path = _arg(args, options, "path", 2, "")
         model_ref = _arg(args, options, "model_ref", 0, "")
         address = _arg(args, options, "address", 1, "")
-        if isinstance(path, str) and path.strip():
-            suffix = os.path.splitext(path.strip())[1].lower()
-            if suffix == ".prt":
-                return route.variant_by_suffix("file_prt")
-            return route.variant_by_suffix("file_xprt")
-        if (
-            isinstance(model_ref, str)
-            and model_ref.strip()
-            and isinstance(address, str)
-            and address.strip()
-        ):
-            return route.variant_by_suffix("snapshot")
-        return route.variant_by_suffix("snapshot")
+        suffix = _inspect_submodel_suffix(
+            model_ref if isinstance(model_ref, str) else "",
+            address if isinstance(address, str) else "",
+            path if isinstance(path, str) else "",
+        )
+        return route.variant_by_suffix(suffix)
     return route.variants[0]
 
 
