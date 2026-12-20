@@ -974,10 +974,12 @@ def test_build_model_terminal_plan_failure_stops_before_connect(monkeypatch):
     assert not [c for c in calls if c[0] == "connect"]
 
 
-def test_build_model_nested_auto_called_even_in_full_layout(monkeypatch):
+def test_build_model_nested_auto_called_with_explicit_nested_points(
+        monkeypatch):
     nested = ModelSpec(
         blocks=[
-            BlockSpec(name="g", type="Усилитель"),
+            BlockSpec(name="g", type="Усилитель",
+                      points=[(100.0, 50.0)]),
             BlockSpec(name="out_0", type="Порт выхода"),
         ],
         wires=[WireSpec(src="g:out:0", dst="out_0:in:0")],
@@ -1000,8 +1002,59 @@ def test_build_model_nested_auto_called_even_in_full_layout(monkeypatch):
     workflows.build_model(spec=spec, layout=True)
 
     placed = [c for c in calls if c[0] == "place_spec_terminals"]
-    assert placed, "вложенный терминал должен обрабатываться"
+    assert placed, "вложенный терминал с явными points уровня обрабатывается"
     assert placed[0][2].get("include_top") is False
+    assert placed[0][2].get("active_paths") == {("sub",)}
+
+
+def test_build_model_nested_without_points_not_auto_aligned(monkeypatch):
+    nested = ModelSpec(
+        blocks=[
+            BlockSpec(name="g", type="Усилитель"),
+            BlockSpec(name="out_0", type="Порт выхода"),
+        ],
+        wires=[WireSpec(src="g:out:0", dst="out_0:in:0")],
+    )
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks",
+           "Блоки:\n  sub [Субмодель] (id=1)")
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "check_wire_endpoints", [])
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=nested),
+    ])
+    workflows.build_model(spec=spec, layout=True)
+
+    assert "place_spec_terminals" not in [c[0] for c in calls]
+
+
+def test_build_model_full_layout_nested_unconnected_terminal_allowed(
+        monkeypatch):
+    nested = ModelSpec(blocks=[
+        BlockSpec(name="t", type="Порт входа"),
+    ], wires=[])
+    calls = []
+    _patch(monkeypatch, calls, "create_project", "проект создан")
+    _patch(monkeypatch, calls, "import_model_text", "блоки импортированы")
+    _patch(monkeypatch, calls, "list_blocks",
+           "Блоки:\n  sub [Субмодель] (id=1)")
+    _patch(monkeypatch, calls, "fit_port_blocks", "подогнано")
+    _patch(monkeypatch, calls, "layout_place", "разложено")
+    _patch(monkeypatch, calls, "place_spec_terminals", "терминалы")
+    monkeypatch.setattr(workflows.session, "current_project", lambda: None)
+
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=nested),
+    ])
+    workflows.build_model(spec=spec, layout=True)
+
+    assert "place_spec_terminals" not in [c[0] for c in calls]
 
 
 def test_build_model_full_layout_keeps_unconnected_terminal(monkeypatch):

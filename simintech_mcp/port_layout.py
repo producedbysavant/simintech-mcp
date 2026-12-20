@@ -25,10 +25,13 @@ from .rules import (
 )
 from .specs import ModelSpec, parse_endpoint
 
+#: Предел вложенности обхода `subsystem` в спецификации (как у фитов).
+MAX_SPEC_DEPTH = 8
 
-#: Геометрия блока, прочитанная через COM или переданная раскладкой.
+
 @dataclass(frozen=True)
 class BlockGeometry:
+    """Геометрия блока: центр, габарит и число портов по сторонам."""
     key: str
     class_name: str
     center: tuple[float, float]
@@ -37,22 +40,20 @@ class BlockGeometry:
     out_ports: int
 
 
-#: Один провод между терминалом и главным блоком.
 @dataclass(frozen=True)
 class TerminalLink:
+    """Один провод между терминалом и главным блоком."""
     terminal: str
     main: str
     side: Literal["left", "right"]
     terminal_index: int
     main_index: int
-    terminal_is_source: bool
-    main_is_input: bool
     wire: tuple[str, int, str, int]
 
 
-#: Итоговое положение терминального блока.
 @dataclass(frozen=True)
 class TerminalPlacement:
+    """Итоговое положение терминального блока и его связи с главным."""
     key: str
     x: float
     y: float
@@ -61,9 +62,9 @@ class TerminalPlacement:
     links: tuple[TerminalLink, ...]
 
 
-#: Причина, по которой терминал не размещён автоматически.
 @dataclass(frozen=True)
 class TerminalIssue:
+    """Причина, по которой терминал не размещён автоматически."""
     key: str
     code: str
     message: str
@@ -71,20 +72,22 @@ class TerminalIssue:
 
 @dataclass(frozen=True)
 class TerminalPlan:
+    """Результат планирования: размещения и замечания."""
     placements: tuple[TerminalPlacement, ...]
     issues: tuple[TerminalIssue, ...]
 
 
 @dataclass(frozen=True)
 class SpecBlock:
+    """Блок уровня спецификации: ключ, класс и наличие явных points."""
     key: str
-    name: str
     class_name: str
     points_given: bool
 
 
 @dataclass(frozen=True)
 class SpecLevel:
+    """Уровень спецификации: путь субмоделей, блоки и провода."""
     path: tuple[str, ...]
     label: str
     blocks: dict[str, SpecBlock]
@@ -125,13 +128,13 @@ def spec_levels(spec: ModelSpec) -> list[SpecLevel]:
     """
     levels: list[SpecLevel] = []
 
-    def walk(level: ModelSpec, path: tuple[str, ...], label: str) -> None:
+    def walk(level: ModelSpec, path: tuple[str, ...], label: str,
+             depth: int = 0) -> None:
         blocks: dict[str, SpecBlock] = {}
         for block in level.blocks:
             key = block.name.lower()
             blocks[key] = SpecBlock(
                 key=key,
-                name=block.name,
                 class_name=block.type,
                 points_given=block.points is not None,
             )
@@ -142,6 +145,8 @@ def spec_levels(spec: ModelSpec) -> list[SpecLevel]:
             wires.append((src, out_index, dst, in_index))
         levels.append(SpecLevel(
             path=path, label=label, blocks=blocks, wires=tuple(wires)))
+        if depth >= MAX_SPEC_DEPTH:
+            return
         for block in level.blocks:
             if block.subsystem is None:
                 continue
@@ -150,6 +155,7 @@ def spec_levels(spec: ModelSpec) -> list[SpecLevel]:
                 block.subsystem,
                 path + (child_key,),
                 f"{label} -> субмодель «{child_key}»",
+                depth + 1,
             )
 
     walk(spec, (), "главная")
@@ -173,7 +179,8 @@ def terminal_block_keys(level: SpecLevel) -> set[str]:
 
 
 def validate_auto_terminals(
-        spec: ModelSpec, *, include_top: bool = True) -> list[str]:
+        spec: ModelSpec, *, include_top: bool = True,
+        active_paths: Optional[set[tuple[str, ...]]] = None) -> list[str]:
     """Проверить терминальные блоки без `points` до импорта.
 
     Каждому такому блоку нужен провод к не-терминальному блоку того же
@@ -185,7 +192,10 @@ def validate_auto_terminals(
     """
     problems: list[str] = []
     for level in spec_levels(spec):
-        if not level.path and not include_top:
+        if active_paths is not None:
+            if level.path not in active_paths:
+                continue
+        elif not level.path and not include_top:
             continue
         auto = auto_terminal_blocks(level)
         if not auto:
@@ -273,14 +283,10 @@ def plan_terminals(
             term, main = src, dst
             side: Literal["left", "right"] = "left"
             term_index, main_index = out_index, in_index
-            terminal_is_source = True
-            main_is_input = True
         else:
             term, main = dst, src
             side = "right"
             term_index, main_index = in_index, out_index
-            terminal_is_source = False
-            main_is_input = False
         if term not in moved_set:
             continue
         links_by[term].append(TerminalLink(
@@ -289,8 +295,6 @@ def plan_terminals(
             side=side,
             terminal_index=term_index,
             main_index=main_index,
-            terminal_is_source=terminal_is_source,
-            main_is_input=main_is_input,
             wire=(src, out_index, dst, in_index),
         ))
 

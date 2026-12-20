@@ -333,17 +333,22 @@ def build_model(spec: Optional[ModelSpec] = None,
     Если `points` заданы у блоков спецификации, `layout=True` не
     переставляет их: координаты остаются из спеки, а линии только
     нормализуются. У терминальных классов (порт-блоки, «В память»/«Из
-    памяти», списки сигналов, ВМ-СИТ) `points` можно не задавать: сервер
-    рассчитает координаты по фактическим портам главного блока и проводам
-    (Y порта `верх + H*(2k+1)/(2N)`, X с зазором 16 px слева для источников
-    и справа для приёмников); явные `points` терминала сохраняются.
-    Терминал без `points` обязан иметь провод к не-терминальному блоку,
-    иначе вызов отказывает до импорта. Если `points` заданы у части
-    не-терминальных блоков, вызов тоже отказывает до импорта. Вложенные
-    `subsystem` обходятся по путям уровней. Без явных `points` раскладка идёт
-    `layout_place`, который сам привязывает подключённые терминалы к портам;
-    при `layout=False` терминалы всё равно ставятся относительно фактического
-    положения главного блока.
+    памяти», списки сигналов, ВМ-СИТ) `points` можно не задавать в
+    авто-режиме (заданы `points` у блоков уровня или `layout=False`): сервер
+    рассчитает координаты по фактическим портам главного блока и проводам.
+    Порт `k` из `N` главного блока высотой `H` с центром `cy_main`:
+    `Y_main = (cy_main - H/2) + H*(2k+1)/(2N)`; центр терминала
+    `cy_term = Y_main - port_offset(h_term, j, M)`, где `port_offset` -
+    смещение подключённого порта терминала от его центра (у однопортового
+    0). X отсчитывается от краёв блоков с зазором `TERMINAL_GAP`; явные
+    `points` терминала сохраняются. Терминал без `points` в авто-режиме
+    обязан иметь провод к не-терминальному блоку, иначе вызов отказывает до
+    импорта. Если `points` заданы у части не-терминальных блоков, вызов тоже
+    отказывает до импорта. Вложенные `subsystem` обходятся по путям уровней,
+    если на их уровне заданы `points` (или `layout=False`). Без явных `points`
+    раскладка идёт `layout_place`, который сам привязывает подключённые
+    терминалы; при `layout=False` терминалы ставятся относительно
+    фактического положения главного блока.
 
     Args:
         spec: ModelSpec - модель блоками и проводами; ровно один источник
@@ -365,7 +370,7 @@ def build_model(spec: Optional[ModelSpec] = None,
             "нужен ровно один источник: spec или model_text")
     explicit_any = False
     top_auto_active = False
-    has_nested_auto = False
+    active_paths: set[tuple[str, ...]] = set()
     if spec is not None:
         levels = spec_levels(spec)
         auto_top = set(auto_terminal_blocks(levels[0]))
@@ -384,10 +389,17 @@ def build_model(spec: Optional[ModelSpec] = None,
                     "сервер); остальным задайте points или layout=False.")
         explicit_any = any(block.points for block in spec.blocks)
         top_auto_active = bool(auto_top) and (explicit_any or not layout)
-        has_nested_auto = any(
-            level.path and auto_terminal_blocks(level) for level in levels)
+        nested_active: set[tuple[str, ...]] = {
+            level.path for level in levels
+            if level.path and auto_terminal_blocks(level)
+            and (not layout or any(
+                block.points_given for block in level.blocks.values()))
+        }
+        active_paths = set(nested_active)
+        if top_auto_active:
+            active_paths.add(())
         problems = validate_auto_terminals(
-            spec, include_top=top_auto_active)
+            spec, active_paths=active_paths)
         if problems:
             raise ToolError(
                 "Терминальные блоки без points: "
@@ -445,19 +457,29 @@ def build_model(spec: Optional[ModelSpec] = None,
                 + ". Блоки созданы, провода не создавались. Проверьте имена "
                   "блоков и индексы портов (0-based), затем повторите "
                   "build_model.")
-        if top_auto_active or has_nested_auto:
+        if active_paths:
             try:
                 placed = place_spec_terminals(
-                    spec, include_top=top_auto_active)
+                    spec, include_top=top_auto_active,
+                    active_paths=active_paths)
             except ToolError as exc:
                 detail = str(exc)
-                if not detail.startswith("Координаты терминалов не рассчитаны"):
-                    detail = f"Координаты терминалов не рассчитаны: {detail}"
-                raise ToolError(
-                    f"{detail}. Блоки созданы, верхнеуровневые провода не "
-                    f"создавались (провода внутри subsystem созданы "
-                    f"импортом текста); задайте points терминальным блокам "
-                    f"или исправьте провода.") from exc
+                if detail.startswith("Применение координат терминалов"):
+                    tail = (
+                        " Блоки созданы, верхнеуровневые провода не "
+                        "создавались; часть координат могла примениться, "
+                        "повторите build_model после восстановления COM.")
+                else:
+                    if not detail.startswith(
+                            "Координаты терминалов не рассчитаны"):
+                        detail = (
+                            f"Координаты терминалов не рассчитаны: {detail}")
+                    tail = (
+                        " Блоки созданы, верхнеуровневые провода не "
+                        "создавались (провода внутри subsystem созданы "
+                        "импортом текста); задайте points терминальным "
+                        "блокам или исправьте провода.")
+                raise ToolError(f"{detail}.{tail}") from exc
             if placed:
                 notes.append(placed)
         connected = 0

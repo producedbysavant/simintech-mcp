@@ -104,9 +104,8 @@ def test_consistent_multiport_wires_give_one_center():
                  size=(64.0, 64.0), in_ports=4, out_ports=4)
     term = _geom("t", "Порт выхода", center=(0.0, 0.0),
                  size=(64.0, 32.0), in_ports=2)
-    # main:out:0 (-24) <- t? Wire direction: main -> term.
-    # term:in:0 (-8) получает от main:out:0 (-24): центр = -16.
-    # term:in:1 (+8) получает от main:out:1 (-8): центр = -16.
+    # main:out:0 (-24) -> term:in:0 (-8): центр терминала -24 - (-8) = -16.
+    # main:out:1 (-8) -> term:in:1 (+8): центр терминала -8 - 8 = -16.
     plan = plan_terminals(
         {"m": main, "t": term},
         [("m", 0, "t", 0), ("m", 1, "t", 1)],
@@ -329,3 +328,24 @@ def test_plan_does_not_move_explicit_terminal():
         ["t", "p"], move_keys=["t"],
     )
     assert [p.key for p in plan.placements] == ["t"]
+
+
+def test_validate_auto_terminals_respects_active_paths():
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="sub", type="Субмодель", subsystem=ModelSpec(
+            blocks=[BlockSpec(name="t", type="Порт входа")],
+            wires=[],
+        )),
+    ])
+    assert validate_auto_terminals(spec, active_paths=set()) == []
+    problems = validate_auto_terminals(spec, active_paths={("sub",)})
+    assert problems and "субмодель" in problems[0]
+
+
+def test_port_offset_rejects_zero_count_and_bad_index():
+    with pytest.raises(ValueError):
+        port_offset(64.0, 0, 0)
+    with pytest.raises(ValueError):
+        port_offset(64.0, 4, 4)
+    with pytest.raises(ValueError):
+        port_offset(64.0, -1, 2)

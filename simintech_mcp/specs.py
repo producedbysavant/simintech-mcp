@@ -17,7 +17,7 @@ from pydantic import (
 
 
 _ENDPOINT_RE = re.compile(
-    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*):(?P<kind>out|in):(?P<index>\d+)$")
+    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*):(?P<kind>out|in):(?P<index>\d+)\Z")
 #: Ключ свойства: буква, цифра или подчёркивание в начале; дальше точки.
 #: Цифра в начале допустима: в каталоге есть `2Str_EVC` и `3Dvis`.
 _PROP_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]*$")
@@ -124,15 +124,11 @@ def parse_endpoint(value: str, expected_kind: str) -> tuple[str, int]:
 
 def _validate_endpoint(value: str, names: Dict[str, str], side: str,
                        expected_kind: str) -> str:
-    match = _ENDPOINT_RE.match(value)
-    if match is None:
+    try:
+        name, _index = parse_endpoint(value, expected_kind)
+    except ValueError as exc:
         raise ValueError(
-            f"{side}={value!r}: ожидается имя:{expected_kind}:индекс")
-    if match.group("kind") != expected_kind:
-        raise ValueError(
-            f"{side}={value!r}: для {side} нужен порт {expected_kind}, "
-            f"а указан {match.group('kind')}")
-    name = match.group("name")
+            f"{side}={value!r}: ожидается имя:{expected_kind}:индекс") from exc
     if name.lower() not in names:
         raise ValueError(
             f"{side}={value!r}: блока {name!r} нет на этом уровне")

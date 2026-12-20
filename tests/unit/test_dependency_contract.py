@@ -106,6 +106,7 @@ REQUIRED = [
 #: Методы, вызываемые сервером у `Project`.
 PROJECT_METHODS = [
     "from_template", "open", "close", "get_main_page", "repaint",
+    "submodel_page",
     "set_calc_end_time", "set_calc_setting", "calc_settings", "simulation",
     "list_signals", "signal", "export_db_to_xml", "show_form",
     "save_xml", "save_binary",

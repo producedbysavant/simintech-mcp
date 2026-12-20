@@ -28,28 +28,41 @@ class _FakeBlock:
         self.out_ports = out_ports
         self.moved_to = []
 
+    def _require_page(self):
+        page = getattr(self, "page", None)
+        if page is not None and _FakePage.current is not page:
+            raise RuntimeError(
+                f"блок {self._name} прочитан с чужой активной страницы")
+
     def get_name(self):
+        self._require_page()
         return self._name
 
     def get_points(self):
+        self._require_page()
         cx, cy = self.center
         return f"[({cx:g} , {cy:g}), ({cx + 16:g} , {cy:g})]"
 
     def get_size(self):
+        self._require_page()
         return self.size
 
     def get_in_port_count(self):
+        self._require_page()
         return self.in_ports
 
     def get_port_count(self):
+        self._require_page()
         return self.in_ports + self.out_ports
 
     def get_out_port(self, index):
+        self._require_page()
         if 0 <= index < self.out_ports:
             return object()
         raise PortError("нет выходного порта")
 
     def set_center(self, x, y):
+        self._require_page()
         self.center = (x, y)
         self.moved_to.append((x, y))
         return self
@@ -65,6 +78,8 @@ class _FakeWire:
 
 
 class _FakePage:
+    current = None
+
     def __init__(self, blocks, wires=None, label="page", log=None):
         self._blocks = list(blocks)
         self._wires = list(wires or [])
@@ -72,14 +87,18 @@ class _FakePage:
         self.activations = 0
         self._label = label
         self._log = log
+        for block in self._blocks:
+            block.page = self
 
     def activate(self):
+        _FakePage.current = self
         self.activations += 1
         if self._log is not None:
             self._log.append(self._label)
         return self
 
     def get_blocks(self):
+        self.activate()
         return list(self._blocks)
 
     def get_wires(self):
@@ -191,7 +210,7 @@ def test_place_spec_terminals_missing_block_raises(monkeypatch):
         BlockSpec(name="main", type="Субмодель", points=[(0.0, 0.0)]),
         BlockSpec(name="t", type="Порт входа"),
     ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
-    with pytest.raises(ToolError, match="t"):
+    with pytest.raises(ToolError, match="не найден"):
         terminal_layout.place_spec_terminals(spec, include_top=True)
 
 
@@ -300,6 +319,7 @@ def test_place_spec_terminals_fails_atomically(monkeypatch):
     with pytest.raises(ToolError, match="разные"):
         terminal_layout.place_spec_terminals(spec, include_top=True)
     assert top_term.moved_to == [], "до ошибки другого уровня ничего не сдвинуто"
+    assert inner_out.moved_to == [], "вложенный терминал тоже не сдвинут"
 
 
 def test_place_spec_terminals_reports_unreadable_points(monkeypatch):
@@ -317,3 +337,116 @@ def test_place_spec_terminals_reports_unreadable_points(monkeypatch):
     ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
     with pytest.raises(ToolError, match="Points"):
         terminal_layout.place_spec_terminals(spec, include_top=True)
+
+
+def test_page_index_disambiguates_same_name_by_class(monkeypatch):
+    to_mem = _FakeBlock("cell", "В память", in_ports=1)
+    from_mem = _FakeBlock("cell", "Из памяти", out_ports=1)
+    page = _FakePage([to_mem, from_mem])
+    _install(monkeypatch, _FakeProject(page))
+    index = terminal_layout._PageIndex(page)
+
+    found_to, problem_to = index.find("cell", "В память")
+    found_from, problem_from = index.find("cell", "Из памяти")
+    bad, problem_bad = index.find("cell", "Порт входа")
+
+    assert problem_to is None and found_to is to_mem
+    assert problem_from is None and found_from is from_mem
+    assert bad is None and problem_bad and "неоднозначен" in problem_bad
+
+
+def test_page_index_rejects_single_block_other_class(monkeypatch):
+    main = _FakeBlock("main", "Константа")
+    page = _FakePage([main])
+    _install(monkeypatch, _FakeProject(page))
+    index = terminal_layout._PageIndex(page)
+
+    block, problem = index.find("main", "Субмодель")
+
+    assert block is None
+    assert problem and "класс «Константа»" in problem
+
+
+def test_place_spec_terminals_reports_wrong_actual_class(monkeypatch):
+    main = _FakeBlock("main", "Константа")
+    term = _FakeBlock("t", "Порт входа", out_ports=1)
+    _install(monkeypatch, _FakeProject(_FakePage([main, term])))
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="main", type="Субмодель", points=[(0.0, 0.0)]),
+        BlockSpec(name="t", type="Порт входа"),
+    ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
+    with pytest.raises(ToolError, match="класс"):
+        terminal_layout.place_spec_terminals(spec, include_top=True)
+
+
+def test_place_spec_terminals_apply_failure_has_own_prefix(monkeypatch):
+    main = _FakeBlock("main", "Субмодель", in_ports=1, out_ports=1)
+    term = _FakeBlock("t", "Порт входа", out_ports=1)
+
+    def fail_center(x, y):
+        raise RuntimeError("COM сбой записи")
+
+    term.set_center = fail_center
+    _install(monkeypatch, _FakeProject(_FakePage([main, term])))
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="main", type="Субмодель", points=[(0.0, 0.0)]),
+        BlockSpec(name="t", type="Порт входа"),
+    ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
+    with pytest.raises(ToolError,
+                       match="Применение координат терминалов"):
+        terminal_layout.place_spec_terminals(spec, include_top=True)
+
+
+def test_place_spec_terminals_normalizes_wires(monkeypatch):
+    wire = _FakeWire()
+    main = _FakeBlock("main", "Субмодель", in_ports=1, out_ports=1)
+    term = _FakeBlock("t", "Порт входа", out_ports=1)
+    page = _FakePage([main, term], wires=[wire])
+    _install(monkeypatch, _FakeProject(page))
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="main", type="Субмодель", points=[(0.0, 0.0)]),
+        BlockSpec(name="t", type="Порт входа"),
+    ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
+    terminal_layout.place_spec_terminals(spec, include_top=True)
+    assert wire.normalized >= 1
+
+
+def test_place_spec_terminals_moves_top_and_nested_with_include_top(
+        monkeypatch):
+    top_main = _FakeBlock("main", "Субмодель", size=(64.0, 64.0),
+                          in_ports=2, out_ports=2)
+    top_term = _FakeBlock("t", "Порт входа", size=(72.0, 16.0),
+                          out_ports=1)
+    sub_block = _FakeBlock("sub", "Субмодель", size=(64.0, 32.0))
+    log = []
+    top_page = _FakePage([top_main, top_term, sub_block], label="main",
+                         log=log)
+    inner_main = _FakeBlock("g", "Усилитель", center=(100.0, 50.0),
+                            size=(60.0, 40.0), in_ports=1, out_ports=1)
+    inner_out = _FakeBlock("out_0", "Порт выхода", size=(72.0, 16.0),
+                           in_ports=1)
+    inner_page = _FakePage([inner_main, inner_out], label="sub", log=log)
+    project = _FakeProject(top_page, {sub_block.id: inner_page})
+    _install(monkeypatch, project)
+    spec = ModelSpec(blocks=[
+        BlockSpec(name="main", type="Субмодель", points=[(0.0, 0.0)]),
+        BlockSpec(name="t", type="Порт входа"),
+        BlockSpec(
+            name="sub", type="Субмодель",
+            subsystem=ModelSpec(
+                blocks=[
+                    BlockSpec(name="g", type="Усилитель",
+                              points=[(100.0, 50.0)]),
+                    BlockSpec(name="out_0", type="Порт выхода"),
+                ],
+                wires=[WireSpec(src="g:out:0", dst="out_0:in:0")],
+            ),
+        ),
+    ], wires=[WireSpec(src="t:out:0", dst="main:in:0")])
+
+    terminal_layout.place_spec_terminals(
+        spec, include_top=True, active_paths={(), ("sub",)})
+
+    assert top_term.center == pytest.approx((-84.0, -16.0))
+    assert inner_out.center == pytest.approx((182.0, 50.0))
+    assert log and log[-1] == "main"
