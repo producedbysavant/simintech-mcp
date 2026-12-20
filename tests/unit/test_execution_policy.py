@@ -380,9 +380,38 @@ def test_doctor_default_passive_even_in_com(monkeypatch):
     assert guard.violations == []
 
 
+def test_doctor_active_com_probe_runs_on_com_thread(monkeypatch):
+    """Активная проверка doctor идёт через пул simintech-com, не в caller."""
+    import threading
+
+    _set_env(monkeypatch, backend="com")
+    probe_threads: List[str] = []
+
+    class _ThreadCheckingClient(_OwnedClientStub):
+        def get_process_id(self) -> int:
+            probe_threads.append(threading.current_thread().name)
+            return super().get_process_id()
+
+    def ensure_on_com_thread() -> _ThreadCheckingClient:
+        probe_threads.append(threading.current_thread().name)
+        return _ThreadCheckingClient(pid=55)
+
+    monkeypatch.setattr(session, "ensure_client", ensure_on_com_thread)
+    monkeypatch.setattr(session, "current_client", lambda: None)
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "current_pack", lambda: None)
+
+    text = workflows.doctor(connect=True)
+
+    assert "[OK] com" in text
+    assert len(probe_threads) == 2
+    assert all(name.startswith("simintech-com") for name in probe_threads)
+    assert probe_threads[0] == probe_threads[1]
+    assert probe_threads[0] != threading.current_thread().name
+
+
 def test_doctor_active_com_probe_records_last_probe(monkeypatch):
     _set_env(monkeypatch, backend="com")
-    guard = _Guard(monkeypatch).install()
     monkeypatch.setattr(session, "ensure_client",
                         lambda: _OwnedClientStub(pid=55))
     monkeypatch.setattr(session, "current_client", lambda: None)
@@ -395,7 +424,6 @@ def test_doctor_active_com_probe_records_last_probe(monkeypatch):
     assert "[OK] com" in active
     assert "PID=55" in active
     assert "[OK] last_probe" in passive
-    assert guard.violations == []
 
 
 # ─── Session guards ───────────────────────────────────────────────

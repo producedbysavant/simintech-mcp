@@ -145,8 +145,16 @@ def _api_version() -> str:
         return "unknown"
 
 
+@runtime.com_threaded
 def _active_com_status() -> str:
-    """Активная проверка COM: создать клиента и получить PID процесса."""
+    """Активная проверка COM на выделенном COM-потоке.
+
+    `doctor` идёт под `workflow_tool` и сам COM-поток не занимает, поэтому
+    создание клиента и `get_process_id` обязаны выполняться внутри
+    `@runtime.com_threaded`: иначе прокси создаётся в чужом апартаменте
+    (CO_E_OBJNOTCONNECTED или зависание), а обвязка теряет
+    `COM_CALL_TIMEOUT` и гейты занятого или небезопасного потока.
+    """
     client = session.ensure_client()
     pid = client.get_process_id()
     ownership = getattr(
