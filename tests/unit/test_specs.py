@@ -207,3 +207,9 @@ def test_nan_prop_rejected():
             BlockSpec(name="k", type="Константа",
                       props={"a": float("nan")}),
         ])
+
+
+def test_empty_points_rejected():
+    """points=[] не означает «координаты не заданы»: это ошибка схемы."""
+    with pytest.raises(ValidationError):
+        BlockSpec(name="k", type="Константа", points=[])

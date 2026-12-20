@@ -36,7 +36,13 @@ class WireSpec(BaseModel):
 
 
 class BlockSpec(BaseModel):
-    """Блок или субмодель."""
+    """Блок или субмодель.
+
+    `points` - координаты блока (первая точка - центр). У терминальных
+    классов (порт-блоки, память, списки сигналов, ВМ-СИТ) поле можно не
+    задавать: `build_model` рассчитает координаты по фактическим портам
+    главного блока и проводам, если терминал подключён к нему.
+    """
 
     name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     type: str = Field(min_length=1)
@@ -44,6 +50,18 @@ class BlockSpec(BaseModel):
     points: list[tuple[float, float]] | None = None
     portnames: str | list[str] | None = None
     subsystem: Optional["ModelSpec"] = None
+
+    @field_validator("points")
+    @classmethod
+    def _points_non_empty(
+            cls, value: list[tuple[float, float]] | None
+    ) -> list[tuple[float, float]] | None:
+        if value is not None and not value:
+            raise ValueError(
+                "points: пустой список не задаёт координаты; уберите поле "
+                "(координаты рассчитает сервер или раскладка) или передайте "
+                "точки")
+        return value
 
 
 class ModelSpec(BaseModel):
@@ -88,6 +106,20 @@ class ModelSpec(BaseModel):
                 _validate_key(key, block.name)
                 _validate_value(value, key)
         return self
+
+
+def parse_endpoint(value: str, expected_kind: str) -> tuple[str, int]:
+    """Разобрать конец провода `имя:out:N` / `имя:in:N` в `(имя, индекс)`.
+
+    Общий разбор для валидации `ModelSpec`, `build_model` и планировщика
+    терминалов: три копии регулярного выражения разошлись бы при правке
+    адресации. Имя возвращается как записано; регистр приводит вызывающий.
+    """
+    match = _ENDPOINT_RE.match(value or "")
+    if match is None or match.group("kind") != expected_kind:
+        raise ValueError(
+            f"конец провода {value!r}: ожидается имя:{expected_kind}:N")
+    return match.group("name"), int(match.group("index"))
 
 
 def _validate_endpoint(value: str, names: Dict[str, str], side: str,

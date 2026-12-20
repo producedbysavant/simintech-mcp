@@ -17,6 +17,8 @@ from simintech_api.constants import BLOCK_GAP
 
 from .. import runtime, session
 from ..app import mcp
+from ..port_layout import BlockGeometry, plan_terminals
+from ..rules import PORT_HEIGHT_CLASSES, TERMINAL_CLASSES
 from .layout_geometry import (
     GRID_STEP,
     LABEL_CLASSES,
@@ -83,13 +85,13 @@ MAX_MOVES = 128
 
 #: Классы, стыкующиеся стопкой вплотную (стандарт: «входные порты единой
 #: колонкой без зазоров»).
-PORT_STACK_CLASSES = ("Порт входа", "Порт выхода")
+PORT_STACK_CLASSES = PORT_HEIGHT_CLASSES
 
 
 def _flush_port_stacks(tokens: list[str],
                        centers: dict[str, tuple[float, float]],
                        sizes: dict[str, tuple[float, float]],
-                       available: dict[str, Block]) -> int:
+                       available: dict[str, Block]) -> set[str]:
     """Стыковать порт-блоки одного класса в слое вплотную.
 
     Стандарт оформления (#24, п.2): блоки одного вида — стопкой без зазоров,
@@ -99,12 +101,13 @@ def _flush_port_stacks(tokens: list[str],
     ревью 02.10.2026: вызов «расставь всё» печатал «сомкнуто вплотную» и тут
     же — наложение, которое сам создал). Считается по фактическим высотам:
     следующий центр — предыдущий + (h1 + h2)/2. Блоки без читаемого класса не
-    трогаются; возвращается число сдвинутых.
+    трогаются; возвращается множество сдвинутых токенов (авто-привязка
+    терминалов может затем снять часть из них со стопки).
     """
     layers: dict[float, list[str]] = {}
     for token in tokens:
         layers.setdefault(centers[token][0], []).append(token)
-    moved = 0
+    moved: set[str] = set()
     for column in layers.values():
         ordered = sorted(column, key=lambda t: centers[t][1])
         runs: list[tuple[str | None, list[str]]] = []
@@ -123,8 +126,105 @@ def _flush_port_stacks(tokens: list[str],
             for prev, token in zip(members, members[1:]):
                 cy = centers[prev][1] + (sizes[prev][1] + sizes[token][1]) / 2
                 centers[token] = (centers[token][0], cy)
-                moved += 1
+                moved.add(token)
     return moved
+
+
+def _apply_terminal_alignment(
+        tokens: list[str],
+        centers: dict[str, tuple[float, float]],
+        sizes: dict[str, tuple[float, float]],
+        available: "dict[str, Block]",
+        classes: dict[str, str],
+        wire_pairs: "list[tuple[str, int, str, int]]",
+        aliases: dict[str, str],
+) -> tuple[set[str], list[str]]:
+    """Привязать подключённые терминалы к портам главных блоков.
+
+    Работает по фактическим размерам и центрам страницы после раскладки.
+    Терминал без провода к не-терминальному блоку не трогается (остаётся
+    в стопке порт-блоков); конфликт многопортового терминала или
+    нечитаемая геометрия дают предупреждение, а не падение раскладки.
+    Возвращает множество перемещённых токенов и строки предупреждений.
+    """
+    terminal_set = {
+        token for token in tokens if classes.get(token) in TERMINAL_CLASSES}
+    if not terminal_set or not wire_pairs:
+        return set(), []
+    # Локальный импорт: `blocks` через `block_size` импортирует этот модуль.
+    from .blocks import read_port_counts
+    token_wires: list[tuple[str, int, str, int]] = []
+    for src_name, out_index, dst_name, in_index in wire_pairs:
+        src_token = aliases.get(src_name, src_name)
+        dst_token = aliases.get(dst_name, dst_name)
+        if src_token in centers and dst_token in centers:
+            token_wires.append((src_token, out_index, dst_token, in_index))
+    needed: set[str] = set()
+    for src, _out, dst, _inn in token_wires:
+        src_terminal = src in terminal_set
+        dst_terminal = dst in terminal_set
+        if src_terminal and not dst_terminal:
+            needed.add(src)
+            needed.add(dst)
+        elif dst_terminal and not src_terminal:
+            needed.add(dst)
+            needed.add(src)
+    if not needed:
+        return set(), []
+    geometry: dict[str, BlockGeometry] = {}
+    warnings: list[str] = []
+    for token in tokens:
+        if token not in needed:
+            continue
+        block = available.get(token)
+        if block is None:
+            continue
+        try:
+            in_ports, out_ports = read_port_counts(block)
+        except Exception as exc:                              # noqa: BLE001
+            if token in terminal_set:
+                warnings.append(
+                    f"терминальный блок «{token}»: число портов не читается "
+                    f"({type(exc).__name__}: {exc})")
+            continue
+        class_name = classes.get(token, "")
+        if not class_name:
+            try:
+                class_name = str(block.class_name).strip()
+            except Exception:                                 # noqa: BLE001
+                class_name = ""
+        geometry[token] = BlockGeometry(
+            key=token,
+            class_name=class_name,
+            center=centers[token],
+            size=sizes[token],
+            in_ports=in_ports,
+            out_ports=out_ports,
+        )
+    all_terminal_keys = [
+        token for token in tokens if token in terminal_set]
+    terminal_keys = [
+        token for token in all_terminal_keys
+        if token in needed and token in geometry]
+    if not terminal_keys:
+        return set(), warnings
+    plan = plan_terminals(
+        geometry, token_wires, all_terminal_keys, move_keys=terminal_keys)
+    for issue in plan.issues:
+        if issue.code == "no_main":
+            continue
+        warnings.append(issue.message)
+    moved: set[str] = set()
+    for placement in plan.placements:
+        if placement.key not in centers:
+            continue
+        old_x, old_y = centers[placement.key]
+        if abs(old_x - placement.x) < 0.01 and abs(old_y - placement.y) < 0.01:
+            continue
+        centers[placement.key] = (placement.x, placement.y)
+        available[placement.key].set_center(placement.x, placement.y)
+        moved.add(placement.key)
+    return moved, warnings
 
 
 def normalize_page_wires(page: Page) -> str:
@@ -278,12 +378,17 @@ def layout_place(block_ids: str = "", connections: str = "",
     страницы (контур читает концы каждой) — `audit_routing`.
 
     **Сетка 8 px и стопки порт-блоков** (стандарт оформления владельца,
-    02.10.2026): 1 квадратик разметки — 8×8; центры ставятся на сетку,
-    поэтому и порты на ней (порты — `cx±16, cy`); «Порт входа»/«Порт выхода»
-    одного класса, соседние в колонке, стыкуются стопкой вплотную — единой
+    02.10.2026): 1 квадратик разметки - 8×8; центры ставятся на сетку,
+    поэтому и порты на ней (порты - `cx±16, cy`); «Порт входа»/«Порт выхода»
+    одного класса, соседние в колонке, стыкуются стопкой вплотную - единой
     колонкой без зазоров (вертикальные зазоры между прочими блоками в
-    стандарте — 8…32 px). Приёмники-порт-блоки выравнивание по портам не
-    двигает: стопка важнее прямого участка к ним.
+    стандарте - 8…32 px). **Связанные терминальные блоки** (порт-блоки,
+    «В память»/«Из памяти», списки сигналов, ВМ-СИТ) после выравнивания
+    привязываются к портам своих главных блоков по фактическим размерам и
+    проводам: X с зазором 16 px слева или справа, Y по формуле
+    `верх + H*(2k+1)/(2N)`; их стопка снимается. Несвязанный порт-блок
+    остаётся в стопке. Конфликт многопортового терминала или нечитаемая
+    геометрия дают ВНИМАНИЕ, раскладку не роняя.
 
     **Порт-блоки — не для раскладки.** «Порт входа»/«Порт выхода» — интерфейс
     схемы, их место по краям, и в `block_ids` раскладки их включать не
@@ -616,13 +721,13 @@ def layout_place(block_ids: str = "", connections: str = "",
     # разъезжались (20/60/100 → 16/64/96 — зазор и наложение вместо смыкания;
     # находка при разборе ревью 02.10.2026). Шаг стопки при высотах
     # порт-блоков 16×N кратен 8 ((16k₁+16k₂)/2 = 8(k₁+k₂)), поэтому от центра,
-    # стоящего на сетке, вся стопка остаётся на сетке. Выравнивание по портам
-    # идёт последним и порт-блоки не трогает (см. ниже); у остальных
-    # приёмников смещение может увести центр с сетки (четверти трёхвходового
-    # «Сумматора» — 12 px) — это назовёт проверка разметки.
+    # стоящего на сетке, вся стопка остаётся на сетке. После выравнивания по
+    # портам идёт отдельная привязка связанных терминалов (см. ниже); у
+    # остальных приёмников смещение может увести центр с сетки (четверти
+    # трёхвходового «Сумматора» - 12 px) - это назовёт проверка разметки.
     _shift_to_margin(centers, sizes)
     _snap_centers(centers)
-    flushed = _flush_port_stacks(tokens, centers, sizes, available)
+    stacked_tokens = _flush_port_stacks(tokens, centers, sizes, available)
     for token in tokens:
         available[token].set_center(*centers[token])
 
@@ -709,6 +814,24 @@ def layout_place(block_ids: str = "", connections: str = "",
                 available[token].set_center(*centers[token])
                 shifted = True
 
+    auto_moved, terminal_warnings = _apply_terminal_alignment(
+        tokens, centers, sizes, available, classes, wire_pairs, aliases)
+    terminal_report: List[str] = []
+    if auto_moved:
+        stacked_tokens -= auto_moved
+        before_shift = dict(centers)
+        _shift_to_margin(centers, sizes)
+        for token in tokens:
+            if centers[token] != before_shift[token]:
+                available[token].set_center(*centers[token])
+        shifted = True
+        terminal_report.append(
+            f"Терминальные блоки: привязано к портам {len(auto_moved)}")
+    if terminal_warnings:
+        terminal_report.append(
+            "ВНИМАНИЕ: терминальные блоки не привязаны: "
+            + "; ".join(terminal_warnings))
+
     applied = [f"  {token}: ({centers[token][0]:.1f}, {centers[token][1]:.1f})"
                for token in tokens]
 
@@ -721,6 +844,8 @@ def layout_place(block_ids: str = "", connections: str = "",
     if shifted:
         project.repaint()
     routes = normalize_page_wires(page)
+    for line in terminal_report:
+        routes += "\n" + line
     # Подписи значений едут вместе со своими блоками. Раскладка их не
     # расставляет (см. докстринг), но после сдвига блока подпись остаётся на
     # прежней точке: у импортированных моделей все они стоят в одной точке
@@ -750,9 +875,9 @@ def layout_place(block_ids: str = "", connections: str = "",
                        "пуст): связи не учтены, блоки встали одной "
                        "колонкой; концы линий открытого проекта через COM "
                        "не читаются.")
-    if flushed:
-        routes += (f"\nСтопки порт-блоков: сомкнуто вплотную {flushed} — "
-                   f"единой колонкой без зазоров")
+    if stacked_tokens:
+        routes += (f"\nСтопки порт-блоков: сомкнуто вплотную "
+                   f"{len(stacked_tokens)} - единой колонкой без зазоров")
     if dropped_labels:
         routes += (f"\nПодписи (не блоки) не расставляются: "
                    f"{len(dropped_labels)} шт.")
