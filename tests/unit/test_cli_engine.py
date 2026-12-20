@@ -22,7 +22,9 @@ VALID_XPRT = (
 )
 
 
-def _binary_prt(visible=1, payload=b"", *, declared=135):
+def _binary_prt(visible=1,
+                payload=b"<Header><project><page/></project></Header>",
+                *, declared=135):
     header = bytearray(declared)
     header[0:4] = declared.to_bytes(4, "little")
     header[4] = 0
@@ -718,12 +720,21 @@ def test_run_project_file_verifies_output_and_time_lines(tmp_path):
         output_paths=("out.txt",),
         expected_lines=("t=0 y=1", "t=10 y=2"))
     assert result.process_status == "completed"
-    assert result.effect_status == "verified"
-    assert result.verified is True and result.ok is True
+    assert result.effect_status == "unverified"
+    assert result.verified is False
+    assert "время" in result.error
     stored = [Path(item) for item in result.artifacts
               if Path(item).name == "out.txt"]
     assert stored and stored[0].is_file()
     assert "y=2" in stored[0].read_text(encoding="utf-8")
+
+    without_end_time = cli_engine.run_project_file(
+        str(project), mmain_path=str(tmp_path / "mmain.exe"),
+        artifacts_dir=str(tmp_path / "art2"), run_callable=fake_runner,
+        output_paths=("out.txt",),
+        expected_lines=("t=0 y=1", "t=10 y=2"))
+    assert without_end_time.effect_status == "verified"
+    assert without_end_time.verified is True
 
 
 def test_run_project_file_mismatched_or_stale_output_is_unverified(tmp_path):
@@ -952,3 +963,76 @@ def test_default_runner_timeout_stops_process_tree_and_cleans(tmp_path):
     assert not alive, "потомок фейкового mmain пережил тайм-аут"
     workspaces_root = Path(os.environ["SIMINTECH_TXN_ROOT"]) / "workspaces"
     assert not workspaces_root.exists() or not any(workspaces_root.iterdir())
+
+
+def test_process_runner_receives_cancel_token_and_shutdown(monkeypatch):
+    import threading
+
+    captured = {}
+
+    class _FakeRunner:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def run(self, spawn_request, cancel=None):
+            captured["cancel"] = cancel
+            set_now = bool(cancel is not None and cancel.is_set())
+            return cli_engine.ProcessOutcome(
+                returncode=None,
+                cancelled=set_now,
+                cleanup_status=cli_engine.CleanupStatus.CONFIRMED,
+            )
+
+    monkeypatch.setattr(cli_engine, "ProcessRunner", _FakeRunner)
+    cli_engine.reset_cancel_for_tests()
+    token = threading.Event()
+    config = cli_engine.HeadlessConfig(mmain_path="mmain.exe", platform="linux")
+    callable_ = cli_engine._process_runner_callable(
+        {}, str(Path(os.environ.get("SIMINTECH_TXN_ROOT", "."))), "model.prt",
+        config, cancel=cli_engine._CombinedCancel(token))
+    request = cli_engine.SpawnRequest(
+        argv=("mmain.exe", "/exit"), timeout_s=1.0, poll_interval_s=0.01,
+        terminate_grace_s=0.1)
+    outcome = callable_(request)
+    assert outcome.cancelled is False
+    assert captured["cancel"].is_set() is False
+    token.set()
+    outcome2 = callable_(request)
+    assert outcome2.cancelled is True
+    token.clear()
+    cli_engine.cancel_active_runs()
+    try:
+        assert captured["cancel"].is_set() is True
+    finally:
+        cli_engine.reset_cancel_for_tests()
+
+
+def test_timeout_error_reports_cleanup_and_opid(tmp_path, monkeypatch):
+    project = _project(tmp_path)
+
+    class _FakeExecutor:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self, request):
+            return cli_engine.OperationResult(
+                opid="op-timeout",
+                process_status=cli_engine.ProcessStatus.TIMED_OUT,
+                cleanup_status=cli_engine.CleanupStatus.UNKNOWN,
+                error="timeout",
+            )
+
+    monkeypatch.setattr(cli_engine, "HeadlessExecutor", _FakeExecutor)
+    mmain = tmp_path / "mmain.exe"
+    mmain.write_bytes(b"fake")
+    with pytest.raises(cli_engine.CliTimeoutError) as excinfo:
+        cli_engine.run_macro(
+            str(project), "macro", timeout=1,
+            mmain_path=str(mmain), artifacts_dir=str(tmp_path / "art"),
+            run_callable=lambda *args, **kwargs: None)
+    text = str(excinfo.value)
+    assert "очистка не подтверждена" in text
+    assert "cleanup=unknown" in text
+    assert "opid=op-timeout" in text
+    assert excinfo.value.opid == "op-timeout"
+    assert excinfo.value.cleanup_status == "unknown"

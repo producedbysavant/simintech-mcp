@@ -13,6 +13,8 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
@@ -89,6 +91,57 @@ _CONFIG_OVERRIDES: Dict[str, Any] = {}
 
 #: Прежний шов запуска: `(cmd, timeout=...) -> CompletedProcess/ProcessOutput`.
 DEFAULT_RUNNER: Optional[Callable[..., Any]] = None
+
+#: Общий токен отмены активных CLI-запусков при закрытии stdio сервера.
+_CANCEL_EVENT = threading.Event()
+_ACTIVE_COND = threading.Condition()
+_active_runs = 0
+
+
+def cancel_active_runs() -> None:
+    """Отменить активные CLI-операции при остановке сервера."""
+    _CANCEL_EVENT.set()
+
+
+def reset_cancel_for_tests() -> None:
+    """Сбросить общий токен отмены между тестами."""
+    _CANCEL_EVENT.clear()
+
+
+def active_run_count() -> int:
+    with _ACTIVE_COND:
+        return _active_runs
+
+
+def wait_active_runs(timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _ACTIVE_COND:
+        while _active_runs > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _ACTIVE_COND.wait(remaining)
+        return True
+
+
+class _CombinedCancel:
+    """Токен отмены запроса вместе с общим токеном закрытия сервера."""
+
+    def __init__(self, token: Optional[Any] = None) -> None:
+        self._token = token
+
+    def is_set(self) -> bool:
+        if _CANCEL_EVENT.is_set():
+            return True
+        token = self._token
+        if token is None:
+            return False
+        checker = getattr(token, "is_set", None)
+        if callable(checker):
+            return bool(checker())
+        if callable(token):
+            return bool(token())
+        return bool(token)
 
 
 # ─── Барьер режима и поиск mmain ──────────────────────────────────
@@ -490,6 +543,7 @@ def _process_runner_callable(
         log_dir: str,
         staged_basename: str,
         config: HeadlessConfig,
+        cancel: Optional[Any] = None,
 ) -> Callable[[SpawnRequest], ProcessOutcome]:
     runner = ProcessRunner(
         platform=config.platform,
@@ -504,7 +558,7 @@ def _process_runner_callable(
 
     def call(spawn_request: SpawnRequest) -> ProcessOutcome:
         _capture_before(spawn_request, sink, log_dir, staged_basename)
-        outcome = runner.run(spawn_request)
+        outcome = runner.run(spawn_request, cancel=cancel)
         _capture_after(outcome, sink)
         return outcome
 
@@ -523,6 +577,7 @@ def _build_config(
         sink: Dict[str, Any],
         log_dir: str,
         staged_basename: str,
+        cancel: Optional[Any] = None,
 ) -> HeadlessConfig:
     overrides = dict(_CONFIG_OVERRIDES)
     limits = overrides.pop("limits", None)
@@ -563,7 +618,8 @@ def _build_config(
             DEFAULT_RUNNER, sink, log_dir, staged_basename)
     else:
         wrapped = _process_runner_callable(
-            sink, log_dir, staged_basename, config)
+            sink, log_dir, staged_basename, config,
+            cancel=_CombinedCancel(cancel))
     return replace(config, run_callable=wrapped)
 
 
@@ -582,6 +638,7 @@ def _run_headless(
         staged_basename: str,
         sink: Dict[str, Any],
 ) -> OperationResult:
+    cancel = getattr(request, "cancel", None)
     config = _build_config(
         mmain=mmain,
         timeout_s=timeout_s,
@@ -593,30 +650,54 @@ def _run_headless(
         sink=sink,
         log_dir=log_dir,
         staged_basename=staged_basename,
+        cancel=cancel,
     )
+    global _active_runs
+    with _ACTIVE_COND:
+        _active_runs += 1
     try:
-        executor = HeadlessExecutor(config)
-        result = executor.run(request)
-    except ProfileBusyError as exc:
-        raise _profile_busy_refusal(operation, exc) from exc
-    except ReconciliationRequiredError as exc:
-        raise CliError(
-            f"сверка журнала требуется перед новой записью: {exc}") from exc
-    except CliError:
-        raise
-    except (JournalError, OwnershipUnknownError, CleanupError,
-            ProcessLaunchError, HeadlessError) as exc:
-        raise CliError(str(exc)) from exc
+        try:
+            executor = HeadlessExecutor(config)
+            result = executor.run(request)
+        except ProfileBusyError as exc:
+            raise _profile_busy_refusal(operation, exc) from exc
+        except ReconciliationRequiredError as exc:
+            raise CliError(
+                f"сверка журнала требуется перед новой записью: {exc}") \
+                from exc
+        except CliError:
+            raise
+        except (JournalError, OwnershipUnknownError, CleanupError,
+                ProcessLaunchError, HeadlessError) as exc:
+            raise CliError(str(exc)) from exc
+    finally:
+        with _ACTIVE_COND:
+            _active_runs = max(0, _active_runs - 1)
+            _ACTIVE_COND.notify_all()
     if result.process_status is ProcessStatus.TIMED_OUT:
         stdout = str(sink.get("stdout") or "")
         stderr = str(sink.get("stderr") or "")
         _write_logs(log_dir, stdout, stderr)
+        cleanup = result.cleanup_status.value
+        confirmed = result.cleanup_status in (
+            CleanupStatus.CONFIRMED, CleanupStatus.NOT_REQUIRED)
+        if confirmed:
+            timeout_text = (
+                f"тайм-аут {timeout_s:g} с: mmain.exe не завершился; "
+                f"процесс остановлен, очистка подтверждена "
+                f"(cleanup={cleanup}, opid={result.opid})")
+        else:
+            timeout_text = (
+                f"тайм-аут {timeout_s:g} с: mmain.exe не завершился; "
+                f"очистка не подтверждена (cleanup={cleanup}, "
+                f"opid={result.opid}), проверьте журнал и профиль")
         raise CliTimeoutError(
-            f"тайм-аут {timeout_s:g} с: mmain.exe не завершился, "
-            f"процесс остановлен",
+            timeout_text,
             stdout=stdout,
             stderr=stderr,
             command=tuple(sink.get("command") or ()),
+            opid=result.opid,
+            cleanup_status=cleanup,
         )
     if (result.process_status is ProcessStatus.NOT_STARTED
             and result.effect_status is EffectStatus.FAILED
@@ -866,6 +947,7 @@ def run_macro(
         env: Optional[Mapping[str, str]] = None,
         allowed_roots: Optional[Sequence[str]] = None,
         artifacts_root: Optional[str] = None,
+        cancel: Optional[Any] = None,
 ) -> CliRunResult:
     """Выполнить экспертный макрос через общий headless-исполнитель.
 
@@ -926,6 +1008,7 @@ def run_macro(
         opid=opid_value,
         keep_staged=bool(keep_copy),
         env=env,
+        cancel=cancel,
         validator=(
             _validate_expert_output if output_path is not None else None),
     )
@@ -969,6 +1052,7 @@ def _convert_project_impl(
         env: Optional[Mapping[str, str]],
         allowed_roots: Optional[Sequence[str]],
         artifacts_root: Optional[str],
+        cancel: Optional[Any] = None,
 ) -> CliRunResult:
     _require_process_launch(operation)
     timeout_s = validate_positive_number(timeout, "timeout")
@@ -987,6 +1071,7 @@ def _convert_project_impl(
             overwrite=True,
             keep_staged=False,
             env=env,
+            cancel=cancel,
         )
     else:
         request = ConvertProjectRequest(
@@ -997,6 +1082,7 @@ def _convert_project_impl(
             overwrite=True,
             keep_staged=False,
             env=env,
+            cancel=cancel,
         )
     sink: Dict[str, Any] = {}
     result = _run_headless(
@@ -1034,6 +1120,7 @@ def convert_project(
         env: Optional[Mapping[str, str]] = None,
         allowed_roots: Optional[Sequence[str]] = None,
         artifacts_root: Optional[str] = None,
+        cancel: Optional[Any] = None,
 ) -> CliRunResult:
     """Конвертировать проект через `/saveas` на изолированной копии.
 
@@ -1044,7 +1131,7 @@ def convert_project(
         "convert_project", project_path, output_path, timeout,
         opid=opid, mmain_path=mmain_path, artifacts_dir=artifacts_dir,
         run_callable=run_callable, env=env, allowed_roots=allowed_roots,
-        artifacts_root=artifacts_root)
+        artifacts_root=artifacts_root, cancel=cancel)
 
 
 def save_as(
@@ -1059,13 +1146,14 @@ def save_as(
         env: Optional[Mapping[str, str]] = None,
         allowed_roots: Optional[Sequence[str]] = None,
         artifacts_root: Optional[str] = None,
+        cancel: Optional[Any] = None,
 ) -> CliRunResult:
     """Синоним `convert_project` для команды `/saveas`."""
     return _convert_project_impl(
         "save_as", project_path, output_path, timeout,
         opid=opid, mmain_path=mmain_path, artifacts_dir=artifacts_dir,
         run_callable=run_callable, env=env, allowed_roots=allowed_roots,
-        artifacts_root=artifacts_root)
+        artifacts_root=artifacts_root, cancel=cancel)
 
 
 # ─── run_project_file ─────────────────────────────────────────────
@@ -1086,6 +1174,7 @@ def run_project_file(
         env: Optional[Mapping[str, str]] = None,
         allowed_roots: Optional[Sequence[str]] = None,
         artifacts_root: Optional[str] = None,
+        cancel: Optional[Any] = None,
 ) -> CliRunResult:
     """Открыть копию проекта и выполнить расчёт в headless-режиме.
 
@@ -1114,6 +1203,7 @@ def run_project_file(
         opid=opid_value,
         keep_staged=bool(keep_copy),
         env=env,
+        cancel=cancel,
     )
     sink: Dict[str, Any] = {}
     result = _run_headless(

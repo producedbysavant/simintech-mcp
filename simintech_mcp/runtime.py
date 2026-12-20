@@ -112,6 +112,12 @@ def shutdown_server() -> None:
     мьютекс из другого потока нельзя; тогда процесс завершается, и мьютекс
     освобождает система.
     """
+    try:
+        from . import cli_engine as _cli_engine
+        _cli_engine.cancel_active_runs()
+        _cli_engine.wait_active_runs(5.0)
+    except Exception:                                      # noqa: BLE001
+        pass
     future: Optional["Future[Any]"] = None
     if _com_session_active():
         try:

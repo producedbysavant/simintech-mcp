@@ -55,7 +55,8 @@ def _binary_prt():
     header[6] = 1
     header[7] = 1
     header[8] = 0
-    return zlib.compress(bytes(header) + b"scenario-model", 9)
+    return zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9)
 
 
 class _FakeProcess:
@@ -197,10 +198,9 @@ async def test_first_read_and_run_scenario_without_com(tmp_path, monkeypatch):
     assert inspection["items"][0]["address"] == "main::K"
     assert len(factory.calls) == 1
 
-    # 4. Расчёт через CLI с проверкой строк и модельного времени.
+    # 4. Расчёт через CLI с проверкой сохранённых строк результата.
     run_text = _text(await mcp.call_tool("run_project_file", {
         "project_path": str(project),
-        "end_time": 10,
         "output_paths": ["out.txt"],
         "expected_lines": ["t=0 y=1", "t=10 y=2"],
     }))

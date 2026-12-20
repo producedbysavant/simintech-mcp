@@ -2861,6 +2861,9 @@ def _inspect_submodel_suffix(model_ref: str, address: str,
         return "snapshot"
     if not obj.filename:
         return "snapshot"
+    filename_suffix = os.path.splitext(obj.filename)[1].lower()
+    if filename_suffix in (".xprt", ".xml"):
+        return "file_xprt"
     return "library"
 
 

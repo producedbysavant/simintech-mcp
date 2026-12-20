@@ -528,3 +528,24 @@ def test_network_role_without_opened_file_is_an_error(monkeypatch):
     monkeypatch.setattr(session, "opened_from", lambda: None)
     with pytest.raises(ToolError):
         project_tools.project_network_role()
+
+
+def test_report_blocks_live_com_routes_without_live_or_project():
+    policy = execution.parse_policy({execution.BACKEND_ENV: "com"})
+    no_live = caps.capabilities_structure(
+        caps.CapabilityContext(live=False, project_open=False),
+        mode=policy)
+    route_no_live = no_live["routes"]["get_block_params:live"]
+    assert route_no_live["available_now"] is False
+    assert "live=False" in route_no_live["blocked_by_context"]
+    assert "project_open=False" in route_no_live["blocked_by_context"]
+
+    live_no_project = caps.capabilities_structure(
+        caps.CapabilityContext(live=True, project_open=False),
+        mode=policy)
+    assert live_no_project["routes"]["get_block_params:live"][
+        "available_now"] is False
+    assert live_no_project["routes"]["create_project:live"][
+        "available_now"] is True
+    assert live_no_project["routes"]["open_project:live"][
+        "available_now"] is True

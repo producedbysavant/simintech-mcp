@@ -9,8 +9,9 @@
 * ``SIMINTECH_MCP_NO_COM``: истинные значения ``1/true/yes/on`` включают
   строгий запрет COM, ложные ``0/false/no/off`` его выключают; любое другое
   значение это ошибка конфигурации. С ``com`` сочетание запрещено; с ``file``
-  сохраняется более строгий ``file``; с ``auto``/``cli``/значением по
-  умолчанию даёт ``cli``.
+  сохраняется более строгий ``file``; с ``auto`` сохраняется строгий ``auto``
+  (ограничение только сужает разрешения, а не открывает CLI-маршруты); с
+  ``cli`` и значением по умолчанию даёт ``cli``.
 
 Неизвестный backend и некорректный ``NO_COM`` дают явную ошибку при проверке
 конфигурации и при первом обращении к политике, без запуска COM.
@@ -284,8 +285,8 @@ def parse_policy(environ: Optional[Mapping[str, str]] = None) -> ExecutionPolicy
     if backend_value == ExecutionMode.AUTO.value:
         if no_com:
             return ExecutionPolicy(
-                mode=ExecutionMode.CLI,
-                source=f"{NO_COM_ENV}=1 при auto",
+                mode=ExecutionMode.AUTO,
+                source=f"{BACKEND_ENV}=auto и {NO_COM_ENV}=1",
                 backend_raw=raw_backend,
                 no_com=True,
             )

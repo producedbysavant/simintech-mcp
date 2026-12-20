@@ -31,7 +31,8 @@ def _binary_prt():
     header[6] = 1
     header[7] = 1
     header[8] = 1
-    return zlib.compress(bytes(header), 9)
+    return zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9)
 
 
 VALID_PRT = _binary_prt()
@@ -519,7 +520,7 @@ async def test_run_project_file_verifies_output_lines(
 
     fake_engine["behaviour"] = behaviour
     text = await _call("run_project_file", {
-        "project_path": str(project), "end_time": 10,
+        "project_path": str(project),
         "output_paths": ["out.txt"],
         "expected_lines": ["0 1", "10 2"]})
     assert "verified" in text
@@ -529,6 +530,14 @@ async def test_run_project_file_verifies_output_lines(
     saved = Path(match.group(1).split(", ")[0].strip())
     assert saved.is_file()
     assert "10 2" in saved.read_text(encoding="utf-8")
+
+    error = await _call_error("run_project_file", {
+        "project_path": str(project), "end_time": 10,
+        "output_paths": ["out.txt"],
+        "expected_lines": ["0 1", "10 2"]})
+    assert "unverified" in error
+    assert "время" in error
+    assert "ошибка инструмента" in error.lower() or "неуспех" in error
 
 
 @pytest.mark.anyio

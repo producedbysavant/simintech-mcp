@@ -106,6 +106,7 @@ class CapabilityContext:
     desktop_available: bool = True
     license_available: bool = True
     profile_busy: bool = False
+    project_open: Optional[bool] = None
     installation_version: str = ""
     available_backends: Optional[FrozenSet[Backend]] = None
 
@@ -732,9 +733,15 @@ def unsupported_for_cli(
 
 #: Поля контекста, которые без явного запроса неизвестны и не выдаются за True.
 _UNKNOWN_CONTEXT_FIELDS = (
-    "live", "dirty", "state", "file_changed", "desktop_available",
-    "license_available", "profile_busy", "installation_version",
+    "live", "dirty", "state", "file_changed", "project_open",
+    "desktop_available", "license_available", "profile_busy",
+    "installation_version",
 )
+
+#: Живые COM-инструменты, которым не нужен уже открытый текущий проект.
+_PROJECT_INDEPENDENT_LIVE_TOOLS = frozenset({
+    "create_project", "open_project",
+})
 
 
 def _context_payload(ctx: CapabilityContext) -> Dict[str, Any]:
@@ -755,6 +762,7 @@ def _context_payload(ctx: CapabilityContext) -> Dict[str, Any]:
         "desktop_available": ctx.desktop_available,
         "license_available": ctx.license_available,
         "profile_busy": ctx.profile_busy,
+        "project_open": ctx.project_open,
         "installation_version": ctx.installation_version,
         "available_backends": available,
     }
@@ -898,6 +906,15 @@ def _context_block_reasons(
     if ("license" in variant.required_contexts
             and context_values.get("license_available") is False):
         reasons.append("license_unavailable")
+    if ("live" in variant.required_contexts
+            and context_values.get("live") is False):
+        reasons.append("live=False")
+    tool_name = variant.id.split(":", 1)[0]
+    if (backend == route_manifest.BACKEND_COM
+            and "live" in variant.required_contexts
+            and tool_name not in _PROJECT_INDEPENDENT_LIVE_TOOLS
+            and context_values.get("project_open") is False):
+        reasons.append("project_open=False")
     return tuple(reasons)
 
 

@@ -144,10 +144,13 @@ def test_no_com_combinations():
         "SIMINTECH_MCP_BACKEND": "file",
         "SIMINTECH_MCP_NO_COM": "1",
     }).mode is execution.ExecutionMode.FILE
-    assert execution.parse_policy({
+    auto_no_com = execution.parse_policy({
         "SIMINTECH_MCP_BACKEND": "auto",
         "SIMINTECH_MCP_NO_COM": "1",
-    }).mode is execution.ExecutionMode.CLI
+    })
+    assert auto_no_com.mode is execution.ExecutionMode.AUTO
+    assert auto_no_com.no_com is True
+    assert auto_no_com.com_allowed is False
     assert execution.parse_policy({
         "SIMINTECH_MCP_BACKEND": "cli",
         "SIMINTECH_MCP_NO_COM": "1",
@@ -588,7 +591,14 @@ def test_cli_route_allowed_with_fake_runner_no_com(
     src = tmp_path / "src"
     src.mkdir()
     project = src / "model.prt"
-    project.write_bytes(b"PRT")
+    import zlib
+
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[6:8] = b"\x01\x01"
+    header[8] = 1
+    project.write_bytes(zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9))
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     out = out_dir / "model.xprt"
