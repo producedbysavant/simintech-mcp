@@ -6,31 +6,38 @@
 (`run_page_script_init`): тело исполняется на инициализации, расчёт не
 запускается, роста модельного времени никто не ждёт.
 
-Пакетное переименование идёт **маленькими скриптами по одному блоку**:
-предел длины скрипта страницы не документирован, а скрипт на несколько
-килобайт уже наблюдался как «не собрался». Смена через временные имена
-защищает от коллизий при перестановке номеров; при сбое инструмент пытается
-вернуть прежние имена и сообщает, что именно осталось.
+Пакетное переименование идёт пачками `contour_plan.run_batch`: все блоки
+сначала уводятся во временные имена, затем получают конечные. Пачки режутся
+по бюджету длины скрипта страницы; каждая операция подтверждается readback
+именем до и после записи. При сбое инструмент возвращает прежние имена
+(тоже пачками) и сообщает, что именно осталось.
 """
 
 from __future__ import annotations
 
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastmcp.exceptions import ToolError
 from simintech_api import Page
 
-from .. import runtime, session
+from .. import page_index, runtime, session
 from ..app import mcp
-from .block_script import runtime_literal
-from .blocks import missing_block, resolve_block
-from .page_script import (activate_or_refuse, refuse_contour_failure,
-                          require_stopped, run_metadata)
+from ..contour_plan import (
+    BatchResult,
+    ContourPlanError,
+    OpResult,
+    Rename,
+    run_batch,
+    staged_rename_ops,
+)
+from ..page_index import PageIndex
+from .blocks import missing_block
+from .page_script import activate_or_refuse, require_stopped
 
 
-#: Предел блоков за один вызов. Каждый блок: отдельный прогон скрипта
-#: страницы с двумя снимками выгрузки; сотня уже занимает COM-поток надолго.
+#: Предел блоков за один вызов. Каждый блок: операция в пачке контура и
+#: readback имени; сотня уже занимает COM-поток надолго.
 MAX_RENAME_BLOCKS = 100
 
 
@@ -51,40 +58,54 @@ class _Entry:
         self.block_id = block_id
 
 
-def _between(lines: List[str], begin: str, end: str) -> Optional[str]:
-    """Строки между маркерами тела; `None`: маркеров нет или они непарны."""
-    try:
-        start = lines.index(begin)
-    except ValueError:
-        return None
-    try:
-        stop = lines.index(end, start + 1)
-    except ValueError:
-        return None
-    return "\n".join(lines[start + 1:stop])
+def _fresh_index(page: Page) -> PageIndex:
+    """Свежий индекс страницы после правки имен.
+
+    Поколение сессии растёт только после возврата инструмента, поэтому
+    post-mutation чтение не доверяет общему кэшу и строится заново.
+    """
+    page_index.invalidate(page)
+    return page_index.for_page(page)
 
 
-def _block_name(page: Page, block_id: int) -> Optional[str]:
+def _block_name(page: Page, block_id: int, *,
+                index: Optional[PageIndex] = None) -> Optional[str]:
     """Текущее имя блока по id; `None`: блок не найден или не читается."""
-    for block in page.get_blocks():
-        try:
-            if int(block.id) == block_id:
-                return block.get_name()
-        except Exception:                                         # noqa: BLE001
-            continue
-    return None
+    try:
+        idx = index if index is not None else _fresh_index(page)
+    except Exception:                                             # noqa: BLE001
+        return None
+    block = idx.by_id(block_id)
+    if block is None:
+        return None
+    entry = idx.entry_of(block)
+    if entry is not None and not entry.name_ok:
+        return None
+    return idx.name_of(block)
 
 
-def _ids_named(page: Page, name: str) -> set[int]:
-    """Все id блоков с таким именем: имена не уникальны у пары памяти."""
-    found: set[int] = set()
-    for block in page.get_blocks():
-        try:
-            if block.get_name() == name:
-                found.add(int(block.id))
-        except Exception:                                         # noqa: BLE001
-            continue
-    return found
+def _occupied_names(index: PageIndex) -> Dict[str, set[int]]:
+    """Занятость имён одним проходом по индексу: имя -> id блоков."""
+    occupied: Dict[str, set[int]] = {}
+    for entry in index.entries:
+        if entry.name_ok and entry.name and entry.block_id is not None:
+            occupied.setdefault(entry.name, set()).add(entry.block_id)
+    return occupied
+
+
+def _failure_text(result: BatchResult) -> str:
+    """Первый сбой пакета человеческим текстом."""
+    if result.error:
+        return result.error
+    for item in result.failed:
+        op = item.op
+        if isinstance(op, Rename):
+            subject = f"блок id={op.block_id} ('{op.old}' -> '{op.new}')"
+        else:
+            subject = f"операция {item.index}"
+        detail = item.detail or item.status
+        return f"{subject}: {detail}"
+    return "исход не подтверждён"
 
 
 def _rename_once(page: Page, block_id: int, old: str, new: str, *,
@@ -99,44 +120,36 @@ def _rename_once(page: Page, block_id: int, old: str, new: str, *,
     if block_id <= 0:
         raise ToolError(f"{what}: id блока {block_id!r} не положительный.")
     activate_or_refuse(page, action=f"{what}: переименование не выполнено")
-    token = "RN" + uuid.uuid4().hex[:12]
-    begin = f"{token}_BEGIN"
-    end = f"{token}_END"
-    body = (
-        f"obj = {block_id};\n"
-        f'if getpropasstring(obj, "Name") <> {runtime_literal(old)} then\n'
-        f'  writelnutf8(fid, "{begin}");\n'
-        '  writelnutf8(fid, "STALE");\n'
-        f'  writelnutf8(fid, "{end}");\n'
-        "else\n"
-        f'  setpropasstring(obj, "Name", {runtime_literal(new)});\n'
-        f'  writelnutf8(fid, "{begin}");\n'
-        '  writelnutf8(fid, getpropasstring(obj, "Name"));\n'
-        f'  writelnutf8(fid, "{end}");\n'
-        "end;\n"
-    )
-    outcome, _restored = run_metadata(
-        body, failed=f"{what}: переименовать в '{new}' не удалось")
-    refuse_contour_failure(
-        outcome, failed=f"{what}: имя не изменено",
+    result = run_batch(
+        [Rename(block_id, old, new)],
+        failed=f"{what}: переименовать в '{new}' не удалось",
         unsure=f"{what}: переименование не подтверждено",
         project_note=(f"Проект уже изменён: {what} мог получить имя '{new}'. "
-                      "Сверьте имена через `list_blocks`."))
-    written = _between(outcome.lines, begin, end)
-    if written is not None and written.strip() == "STALE":
+                      "Сверьте имена через `list_blocks`."),
+        token_label=what, what="Имя")
+    if not result.results:
+        if result.error:
+            raise ToolError(result.error)
+        raise ToolError(
+            f"{what}: имя не подтверждено: исход контура без ответа. "
+            "Сверьте имена через `list_blocks`.")
+    item = result.results[0]
+    if item.status == "stale":
         current = _block_name(page, block_id)
         raise ToolError(
             f"{what}: имя изменилось с момента проверки; сейчас "
             f"{current!r}, ожидалось {old!r}. Блок не переименован: "
             "повторите вызов, чтобы адресоваться по актуальному имени.")
-    if written is not None and written.strip() == new:
+    if item.status == "ok":
         return
+    if result.error and item.status == "not-run":
+        raise ToolError(result.error)
     # Расхождение чтения и записи: тело могло применить имя, а прочитать
     # старое. Проверяем факт по id, а не по строке ответа.
     actual_now = _block_name(page, block_id)
     if actual_now == new:
         return
-    actual = written.strip() if written is not None else "нет ответа"
+    actual = item.after if item.after is not None else "нет ответа"
     raise ToolError(
         f"{what}: имя не подтверждено. Запрошено '{new}', после записи в "
         f"блоке {actual!r}; по id {block_id} сейчас "
@@ -144,41 +157,93 @@ def _rename_once(page: Page, block_id: int, old: str, new: str, *,
         "получил новое имя, откат не нужен.")
 
 
-def _rollback(page: Page, entries: List[_Entry]) -> List[str]:
+def _rollback_batch(ops: List[Rename], *,
+                    project: Any = None) -> tuple[List[OpResult], str]:
+    """Выполнить пачку отката; вернуть результаты и текст отказа контура."""
+    if not ops:
+        return [], ""
+    try:
+        result = run_batch(
+            ops, project=project, stop_on_error=False,
+            token_label="rename_rollback", what="Откат имён",
+            failed="откат имён контуром не выполнен",
+            unsure="откат имён не подтверждён",
+            project_note=("Проект мог остаться с временными именами; "
+                          "сверьте имена через `list_blocks`."))
+    except ToolError as exc:
+        return [], str(exc)
+    if result.error:
+        return list(result.results), result.error
+    return list(result.results), ""
+
+
+def _rollback(page: Page, entries: List[_Entry], *,
+              project: Any = None) -> List[str]:
     """Вернуть прежние имена; вернуть список нерешённых проблем.
 
     Сначала все блоки уводятся на свежие временные имена (`__rollback_*`),
     потом временные возвращаются в прежние. Два прохода нужны из-за
     перестановок: `a -> b`, `b -> a` после половины правок нельзя вернуть
-    одним движением, не задев занятое имя.
+    одним движением, не задев занятое имя. Оба прохода идут пачками контура,
+    а не отдельным прогоном на блок.
     """
     problems: List[str] = []
-    staged: List[tuple[_Entry, str]] = []
-    for index, entry in enumerate(entries):
-        current = _block_name(page, entry.block_id)
-        if current is None:
-            problems.append(f"id={entry.block_id} ('{entry.old}') не найден")
-            continue
-        if current == entry.old:
-            staged.append((entry, entry.old))
-            continue
-        fresh = f"__rollback_{uuid.uuid4().hex[:8]}_{index}"
-        try:
-            _rename_once(page, entry.block_id, current, fresh,
-                         what=f"откат '{entry.old}'")
-        except ToolError as exc:
-            problems.append(f"id={entry.block_id} не уведён в '{fresh}': {exc}")
-            continue
-        staged.append((entry, fresh))
-    for entry, current in staged:
-        if current == entry.old:
-            continue
-        try:
-            _rename_once(page, entry.block_id, current, entry.old,
-                         what=f"откат '{entry.old}'")
-        except ToolError as exc:
-            problems.append(
-                f"id={entry.block_id} не возвращён в '{entry.old}': {exc}")
+    staged: List[List[Any]] = []
+    first_ops: List[Rename] = []
+    first_entries: List[_Entry] = []
+    page_idx = _fresh_index(page)
+    try:
+        for index, entry in enumerate(entries):
+            current = _block_name(page, entry.block_id, index=page_idx)
+            if current is None:
+                problems.append(
+                    f"id={entry.block_id} ('{entry.old}') не найден")
+                continue
+            if current == entry.old:
+                staged.append([entry, entry.old, False])
+                continue
+            fresh = f"__rollback_{uuid.uuid4().hex[:8]}_{index}"
+            first_ops.append(Rename(entry.block_id, current, fresh))
+            first_entries.append(entry)
+            staged.append([entry, fresh, True])
+        if first_ops:
+            results, contour_error = _rollback_batch(first_ops,
+                                                     project=project)
+            by_index = {item.index: item for item in results}
+            for position, entry in enumerate(first_entries):
+                item = by_index.get(position)
+                if item is None or not item.ok:
+                    reason = (item.detail or item.status) if item is not None \
+                        else (contour_error or "нет ответа контура")
+                    problems.append(
+                        f"id={entry.block_id} не уведён во временное имя: "
+                        f"{reason}")
+                    for entry_stage in staged:
+                        if entry_stage[0] is entry:
+                            entry_stage[2] = False
+                            break
+        second_ops: List[Rename] = []
+        second_entries: List[_Entry] = []
+        for entry, current_name, moved in staged:
+            if not moved or current_name == entry.old:
+                continue
+            second_ops.append(Rename(entry.block_id, current_name,
+                                     entry.old))
+            second_entries.append(entry)
+        if second_ops:
+            results, contour_error = _rollback_batch(second_ops,
+                                                     project=project)
+            by_index = {item.index: item for item in results}
+            for position, entry in enumerate(second_entries):
+                item = by_index.get(position)
+                if item is None or not item.ok:
+                    reason = (item.detail or item.status) if item is not None \
+                        else (contour_error or "нет ответа контура")
+                    problems.append(
+                        f"id={entry.block_id} не возвращён в '{entry.old}': "
+                        f"{reason}")
+    finally:
+        page_index.invalidate(page)
     return problems
 
 
@@ -216,21 +281,25 @@ def rename_block(block: str, new_name: str) -> str:
     """
     project = session.ensure_project()
     page = project.get_main_page()
-    target = resolve_block(page, block)
+    page_idx = page_index.for_page(page)
+    target = page_idx.resolve(block)
     if target is None:
         return missing_block(block)
-    old = target.get_name()
+    old = page_idx.name_of(target)
     new = _validated_name(new_name, old)
     if new == old:
         return f"Блок уже называется '{old}': имя не изменено."
-    occupied = _ids_named(page, new) - {int(target.id)}
+    target_id = page_idx.id_of(target)
+    if target_id is None:
+        target_id = int(target.id)
+    occupied = set(page_idx.name_ids(new)) - {target_id}
     if occupied:
         raise ToolError(
             f"имя '{new}' уже занято блоком id={sorted(occupied)[0]}: "
             "переименование в занятое имя отвергается, чтобы не создать "
             "двойника. Сначала освободите имя или выберите другое.")
     require_stopped(project, "rename_block", "Имя")
-    _rename_once(page, int(target.id), old, new, what=f"блок '{old}'")
+    _rename_once(page, target_id, old, new, what=f"блок '{old}'")
     return (f"Блок '{old}' переименован в '{new}'. "
             "Режим метаданных: расчёт не запускался, модельное время "
             "сброшено.")
@@ -244,12 +313,13 @@ def rename_blocks(mapping: Dict[str, str]) -> str:
     Перестановка номеров (`f3 -> f4`, `f4 -> f5`) выполняется через временные
     имена: сначала все блоки уводятся в `__rename_*`, затем получают конечные
     имена. Это исключает коллизии. Атомарности у среды нет: при сбое
-    инструмент пытается вернуть прежние имена и сообщает, что осталось.
+    инструмент пытается вернуть прежние имена (пачками контура) и сообщает,
+    что осталось.
 
-    Каждый блок меняется отдельным маленьким скриптом: предел длины скрипта
-    страницы не документирован, а скрипт на несколько килобайт уже наблюдался
-    как «не собрался». Поэтому вызов состоит из 2N прогонов моста и на
-    31 блоке заметно дороже одиночного. Перед вызовом сделайте копию `.prt`.
+    Операции идут пачками в одном или нескольких прогонах `run_batch`: длина
+    скрипта страницы ограничена (около 5 КБ), поэтому пачки режутся по
+    бюджету, а не по одному блоку. Каждая запись подтверждается readback
+    имени до и после. Перед вызовом сделайте копию `.prt`.
 
     Args:
         mapping: словарь `{текущее_имя: новое_имя}`. Старые имена ищутся на
@@ -260,20 +330,23 @@ def rename_blocks(mapping: Dict[str, str]) -> str:
     if len(mapping) > MAX_RENAME_BLOCKS:
         raise ToolError(
             f"mapping: {len(mapping)} пар больше предела {MAX_RENAME_BLOCKS} "
-            "за вызов. Каждая пара - отдельный прогон скрипта страницы; "
-            "разбейте работу на части и сверяйте имена после каждой.")
+            "за вызов. Разбейте работу на части и сверяйте имена после "
+            "каждой.")
     project = session.ensure_project()
     page = project.get_main_page()
+    page_idx = page_index.for_page(page)
     entries: List[_Entry] = []
     missing: List[str] = []
     old_ids: Dict[int, str] = {}
     for key, new_name in mapping.items():
-        target = resolve_block(page, key)
+        target = page_idx.resolve(key)
         if target is None:
             missing.append(key)
             continue
-        block_id = int(target.id)
-        old = target.get_name()
+        block_id = page_idx.id_of(target)
+        if block_id is None:
+            block_id = int(target.id)
+        old = page_idx.name_of(target)
         if block_id in old_ids:
             raise ToolError(
                 f"ключи '{old_ids[block_id]}' и '{key}' указывают на один "
@@ -290,7 +363,9 @@ def rename_blocks(mapping: Dict[str, str]) -> str:
             + ". Имена сверьте через `list_blocks`; работа не начата.")
     if not entries:
         return "Все имена уже совпадают: переименовывать нечего."
-    # Новые имена уникальны и не заняты блоками вне карты.
+    # Новые имена уникальны и не заняты блоками вне карты. Занятость
+    # собирается по индексу один раз, а не сканом страницы на каждое имя.
+    occupied = _occupied_names(page_idx)
     seen: Dict[str, str] = {}
     for entry in entries:
         if entry.new in seen:
@@ -298,34 +373,44 @@ def rename_blocks(mapping: Dict[str, str]) -> str:
                 f"новое имя '{entry.new}' назначено двум блокам "
                 f"('{seen[entry.new]}' и '{entry.old}'): карта неоднозначна.")
         seen[entry.new] = entry.old
-        outside = _ids_named(page, entry.new) - set(old_ids)
+        outside = occupied.get(entry.new, set()) - set(old_ids)
         if outside:
             raise ToolError(
                 f"новое имя '{entry.new}' уже занято блоком "
                 f"id={sorted(outside)[0]}, которого нет в карте: освободите "
                 "имя или включите его в переименование.")
-        if _ids_named(page, entry.temp):
+        if occupied.get(entry.temp):
             raise ToolError(
                 f"временное имя '{entry.temp}' уже занято: повторите вызов.")
-    require_stopped(project, "rename_blocks", "Имена")
     try:
-        for entry in entries:
-            _rename_once(page, entry.block_id, entry.old, entry.temp,
-                         what=f"блок '{entry.old}' (шаг 1)")
-        for entry in entries:
-            _rename_once(page, entry.block_id, entry.temp, entry.new,
-                         what=f"блок '{entry.old}' (шаг 2)")
+        ops = staged_rename_ops(
+            [(entry.block_id, entry.old, entry.new) for entry in entries],
+            [entry.temp for entry in entries])
+        result = run_batch(
+            ops, project=project, token_label="rename_blocks", what="Имена",
+            failed="переименовать блоки не удалось",
+            unsure="переименование блоков не подтверждено",
+            project_note=("Проект уже изменён: часть блоков могла получить "
+                          "новые или временные имена; выполняется откат."))
+    except ContourPlanError as exc:
+        raise ToolError(f"имена не изменены: {exc}") from exc
     except ToolError as exc:
-        problems = _rollback(page, entries)
-        state = ("Откат выполнен: прежние имена восстановлены."
-                 if not problems else
-                 "Откат неполон: " + "; ".join(problems))
-        raise ToolError(
-            f"Переименование не завершено: {exc} {state} Сверьте имена через "
-            "`list_blocks`; перед повтором восстановите `.prt` из копии, если "
-            "состояние расходится.") from exc
-    shown = ", ".join(f"{entry.old} -> {entry.new}" for entry in entries[:20])
-    more = (f" и ещё {len(entries) - 20}" if len(entries) > 20 else "")
-    return (f"Переименовано {len(entries)} блок(ов): {shown}{more}. "
-            "Режим метаданных: расчёт не запускался, модельное время "
-            "сброшено.")
+        failure = str(exc)
+    else:
+        if result.ok:
+            shown = ", ".join(
+                f"{entry.old} -> {entry.new}" for entry in entries[:20])
+            more = (f" и ещё {len(entries) - 20}"
+                    if len(entries) > 20 else "")
+            return (f"Переименовано {len(entries)} блок(ов): {shown}{more}. "
+                    "Режим метаданных: расчёт не запускался, модельное время "
+                    "сброшено.")
+        failure = _failure_text(result)
+    problems = _rollback(page, entries, project=project)
+    state = ("Откат выполнен: прежние имена восстановлены."
+             if not problems else
+             "Откат неполон: " + "; ".join(problems))
+    raise ToolError(
+        f"Переименование не завершено: {failure} {state} Сверьте имена через "
+        "`list_blocks`; перед повтором восстановите `.prt` из копии, если "
+        "состояние расходится.")

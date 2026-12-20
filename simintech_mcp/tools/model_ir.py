@@ -28,7 +28,6 @@ from simintech_api.model_ir import (
     load_default_contracts,
     parse_model_text,
     parse_xprt,
-    parse_xprt_file,
     semantic_coverage,
     topology_to_ir,
 )
@@ -38,6 +37,7 @@ from simintech_api.topology import parse_topology
 from .. import experiment_ledger, model_store, runtime, session, sandbox
 from ..contracts import check_model_contracts
 from ..app import mcp
+from ..project_snapshot import ProjectSnapshot
 from .model_text import page_export_text
 
 #: Предел файла модели для `load_model(path=...)`: реальная выгрузка
@@ -77,30 +77,25 @@ def _current_project_id() -> int:
 
 
 @runtime.com_threaded
-def _project_xprt_path() -> str:
-    """Выгрузить текущий проект в `.xprt`; расчёт не запускается.
+def _current_project_snapshot() -> ProjectSnapshot:
+    """Локальный снимок текущего проекта; расчёт не запускается.
 
     Перед `SaveProjectXML` нужны те же два шага, что у `save_project`:
     чтение состояния и показ формы. Без них живой прогон 29.10.2026 терял
     COM на пустом и на открытом проекте: mmain не отвечал, сессия
-    сбрасывалась. Файловый путь `load_model(path=...)` работал.
+    сбрасывалась. Файловый путь `load_model(path=...)` работал. Снимок
+    локальный, а не общий кэш: его закрывает вызывающий, иначе следующие
+    источники или контур могут вычистить кэш до разбора.
     """
     project = session.ensure_project()
-    root = tempfile.mkdtemp(prefix="simintech-ir-")
-    path = Path(root) / "project.xprt"
-    try:
-        state = project.simulation().get_state()
-        if state != 0:
-            raise ToolError(
-                f"снимок IR отложен: проект не в остановленном состоянии "
-                f"(состояние {state}). Остановите расчёт (`stop`) и "
-                f"повторите; файл не создан.")
-        project.show_form()
-        project.save_xml(str(path))
-    except Exception:
-        shutil.rmtree(root, ignore_errors=True)
-        raise
-    return str(path)
+    state = project.simulation().get_state()
+    if state != 0:
+        raise ToolError(
+            f"снимок IR отложен: проект не в остановленном состоянии "
+            f"(состояние {state}). Остановите расчёт (`stop`) и "
+            f"повторите; файл не создан.")
+    project.show_form()
+    return ProjectSnapshot.from_project(project)
 
 
 @runtime.com_threaded
@@ -169,11 +164,11 @@ def read_model(path: str, sources: List[str],
     text: Optional[ModelIR] = None
     topology: Optional[ModelIR] = None
     if "xprt" in sources:
-        path_value = _project_xprt_path()
+        snapshot = _current_project_snapshot()
         try:
-            xprt = parse_xprt_file(path_value)
+            xprt = snapshot.model()
         finally:
-            shutil.rmtree(Path(path_value).parent, ignore_errors=True)
+            snapshot.close()
     if "model_text" in sources:
         text = parse_model_text(_text_source(), source_name="model-text")
     if "topology" in sources:

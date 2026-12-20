@@ -258,3 +258,47 @@ async def test_library_view_refuses_for_template_project(
             "inspect_submodel",
             {"model_ref": loaded["model_ref"], "address": "main::U"})
     assert "из шаблона" in str(exc.value)
+
+
+def test_read_prt_takes_snapshot_and_cleans_up(monkeypatch, tmp_path):
+    """`.prt` снимается через ProjectSnapshot, временный файл убирается."""
+    from simintech_mcp import session
+    from simintech_mcp.tools import submodel
+
+    target = tmp_path / "x.prt"
+    target.write_bytes(b"prt")
+    saved = []
+
+    class Opened:
+        id = 99
+
+        def __init__(self):
+            self.closed = False
+
+        def save_xml(self, path):
+            saved.append(path)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(INNER_PAGE)
+
+        def close(self):
+            self.closed = True
+
+    opened = Opened()
+
+    class FakeProject:
+        @staticmethod
+        def open(client, path):
+            return opened
+
+    monkeypatch.setattr(submodel, "Project", FakeProject)
+    monkeypatch.setattr(session, "ensure_client", lambda: object())
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "opened_from", lambda: None)
+
+    model, warnings = submodel._read_prt(str(target))
+
+    assert model.objects
+    assert warnings == []
+    assert opened.closed
+    assert saved
+    assert not os.path.exists(os.path.dirname(saved[0]))

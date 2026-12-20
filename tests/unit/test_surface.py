@@ -28,6 +28,7 @@ _PLAIN_TOOLS = {
     "forget_experiment",
     "help_text", "project_network_role", "create_pack",
     "search_language_functions", "get_language_function",
+    "convert_project", "run_macro_file", "run_project_file",
 }
 
 
@@ -84,7 +85,7 @@ _MUTATING_TOOLS = {
     "import_model_text", "set_page_script", "run_page_script",
     "inject_submodel_script", "set_signal", "set_calc_time",
     "set_project_config",
-    "build_model", "build_and_verify", "format_model",
+    "build_model", "build_and_verify", "format_model", "apply_edits",
 }
 
 #: Чистые чтения — аннотация `readOnlyHint: True`: ни проект, ни сессия, ни
@@ -208,6 +209,8 @@ async def test_all_tools_registered():
         "simulate", "format_model", "load_model", "get_model_manifest",
         "query_model", "record_experiment", "forget_experiment",
         "inspect_submodel",
+        "convert_project", "run_macro_file", "run_project_file",
+        "apply_edits",
     }
     assert expected == names, (
         f"не хватает: {sorted(expected - names)}; "

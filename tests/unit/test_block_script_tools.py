@@ -212,6 +212,30 @@ async def test_get_block_script_refuses_unknown_block(monkeypatch, tmp_path):
     assert project.saved == 0, "снимок снят, хотя блока нет"
 
 
+@pytest.mark.anyio
+async def test_get_block_script_caches_snapshot_until_mutation(
+        monkeypatch, tmp_path):
+    """Повторное чтение в одном поколении не снимает проект заново."""
+    project = _ScriptProject({"LangBlock_0": _ScriptBlock("LangBlock_0", 1)})
+    _install(monkeypatch, tmp_path, project)
+
+    first = _text(await mcp.call_tool("get_block_script",
+                                      {"block": "LangBlock_0"}))
+    second = _text(await mcp.call_tool("get_block_script",
+                                       {"block": "LangBlock_0"}))
+
+    assert first == second
+    assert project.saved == 1
+
+    session.mark_mutated()
+    try:
+        _text(await mcp.call_tool("get_block_script",
+                                  {"block": "LangBlock_0"}))
+    finally:
+        session.clear_unsaved()
+    assert project.saved == 2
+
+
 # ─── set_block_script ───────────────────────────────────────────────────────
 
 

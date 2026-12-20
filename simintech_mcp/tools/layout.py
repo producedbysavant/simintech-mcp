@@ -15,9 +15,10 @@ from fastmcp.exceptions import ToolError
 from simintech_api import Block, Page
 from simintech_api.constants import BLOCK_GAP
 
-from .. import runtime, session
+from .. import page_index, runtime, session
 from ..app import mcp
 from .layout_geometry import (
+    EM_DASH,
     GRID_STEP,
     LABEL_CLASSES,
     MARGIN,
@@ -89,7 +90,7 @@ PORT_STACK_CLASSES = ("Порт входа", "Порт выхода")
 def _flush_port_stacks(tokens: list[str],
                        centers: dict[str, tuple[float, float]],
                        sizes: dict[str, tuple[float, float]],
-                       available: dict[str, Block]) -> int:
+                       classes: dict[str, str]) -> int:
     """Стыковать порт-блоки одного класса в слое вплотную.
 
     Стандарт оформления (#24, п.2): блоки одного вида — стопкой без зазоров,
@@ -98,7 +99,8 @@ def _flush_port_stacks(tokens: list[str],
     через него собирать нельзя — сдвиг насадил бы порты на него (находка
     ревью 02.10.2026: вызов «расставь всё» печатал «сомкнуто вплотную» и тут
     же — наложение, которое сам создал). Считается по фактическим высотам:
-    следующий центр — предыдущий + (h1 + h2)/2. Блоки без читаемого класса не
+    следующий центр - предыдущий + (h1 + h2)/2. Классы приходят из индекса
+    страницы: повторных COM-чтений нет. Блоки без читаемого класса не
     трогаются; возвращается число сдвинутых.
     """
     layers: dict[float, list[str]] = {}
@@ -109,10 +111,7 @@ def _flush_port_stacks(tokens: list[str],
         ordered = sorted(column, key=lambda t: centers[t][1])
         runs: list[tuple[str | None, list[str]]] = []
         for token in ordered:
-            try:
-                cls: str | None = available[token].class_name
-            except Exception:                                     # noqa: BLE001
-                cls = None
+            cls: str | None = classes.get(token)
             if cls is not None and runs and runs[-1][0] == cls:
                 runs[-1][1].append(token)
             else:
@@ -166,7 +165,9 @@ def normalize_page_wires(page: Page) -> str:
 def _place_value_labels_after_layout(page: Page,
                                      available: "Dict[str, Block]",
                                      text: str,
-                                     lines: "List[str]") -> int:
+                                     lines: "List[str]",
+                                     index: "page_index.PageIndex | None" = None
+                                     ) -> int:
     """Вернуть подписи значений к их блокам после сдвига блоков.
 
     Раскладка подписи не двигает (они не блоки, см. `layout_place`), поэтому
@@ -176,19 +177,14 @@ def _place_value_labels_after_layout(page: Page,
     `text` - уже снятая выгрузка страницы (её берёт граф открытого проекта):
     карта `parentblock` читается из неё, и второй контурный прогон не нужен.
     Если подписей на странице нет, выгрузка не снимается вовсе: проверка
-    идёт по классам уже собранных блоков.
+    идёт по классам из индекса страницы, без повторных COM-чтений.
 
     Сбой подгонки не роняет раскладку: подписи - оформление, а блоки уже
     расставлены. Причина называется строкой в ответе, а не молчанием.
     """
-    has_labels = False
-    for block in available.values():
-        try:
-            if block.class_name == "constLabel":
-                has_labels = True
-                break
-        except Exception:                                     # noqa: BLE001
-            continue
+    page_idx = index if index is not None else page_index.for_page(page)
+    has_labels = any(page_idx.class_of(block) == "constLabel"
+                     for block in available.values())
     if not has_labels:
         return 0
     # Локальный импорт: `fits` импортирует `layout` (first_point,
@@ -387,13 +383,17 @@ def layout_place(block_ids: str = "", connections: str = "",
         return ("Блоки не двигались: normalize_only."
                 + normalize_page_wires(page))
 
+    page_idx = page_index.for_page(page)
     available: dict[str, Block] = {}
-    for block in page.get_blocks():
-        available[str(block.id)] = block
-        try:
-            available[block.get_name()] = block
-        except Exception:
-            continue
+    entry_by_token: dict[str, "page_index.IndexedBlock"] = {}
+    for entry in page_idx.entries:
+        if entry.block_id is not None:
+            id_token = str(entry.block_id)
+            available[id_token] = entry.block
+            entry_by_token[id_token] = entry
+        if entry.name_ok:
+            available[entry.name] = entry.block
+            entry_by_token[entry.name] = entry
 
     tokens = [t.strip() for t in block_ids.split(",") if t.strip()]
     bare_call = not tokens and not connections.strip()
@@ -402,11 +402,11 @@ def layout_place(block_ids: str = "", connections: str = "",
         # неперечисленные блоки в (0,0) друг на друге, и «куча» выглядела
         # успешно расставленной. Имя, которого COM не отдал, заменяется
         # числовым id — блок всё равно должен быть расставлен.
-        for block in page.get_blocks():
-            try:
-                tokens.append(block.get_name())
-            except Exception:                                 # noqa: BLE001
-                tokens.append(str(block.id))
+        for entry in page_idx.entries:
+            if entry.name_ok:
+                tokens.append(entry.name)
+            else:
+                tokens.append(str(entry.block_id))
     missing = [t for t in tokens if t not in available]
     if missing:
         raise ToolError(
@@ -419,11 +419,7 @@ def layout_place(block_ids: str = "", connections: str = "",
     dropped_labels: list[str] = []
     kept: list[str] = []
     for token in tokens:
-        try:
-            cls = available[token].class_name
-        except Exception:                                     # noqa: BLE001
-            kept.append(token)
-            continue
+        cls = page_idx.class_of(available[token])
         if cls in LABEL_CLASSES:
             dropped_labels.append(token)
         else:
@@ -433,15 +429,21 @@ def layout_place(block_ids: str = "", connections: str = "",
     # `connect` запоминает концы линий именами блоков (`WIRES`), а блоки здесь
     # разрешено адресовать числовыми id (`block_ids='1,2'`). Без перевода имён в
     # токены `centers` совпадений не находил, и выравнивание молча пропускалось.
-    # `available` хранит оба ключа — и id, и имя.
+    # `available` хранит оба ключа - и id, и имя; id и имя берутся из индекса.
     aliases: dict[str, str] = {}
     for token in tokens:
         block = available[token]
-        aliases.setdefault(str(block.id), token)
-        try:
-            aliases.setdefault(block.get_name(), token)
-        except Exception:                                     # noqa: BLE001
-            continue
+        block_id = page_idx.id_of(block)
+        if block_id is not None:
+            aliases.setdefault(str(block_id), token)
+        token_entry = entry_by_token.get(token)
+        if token_entry is not None:
+            if not token_entry.name_ok:
+                continue
+            block_name = token_entry.name
+        else:
+            block_name = page_idx.name_of(block)
+        aliases.setdefault(block_name, token)
 
     #: Пары с индексами портов из выгрузки открытого проекта (реестр `connect`
     #: пуст): ими выравнивание приёмников по источникам распространяется и на
@@ -463,10 +465,14 @@ def layout_place(block_ids: str = "", connections: str = "",
         # 02.10.2026).
         by_name: dict[str, str] = {}
         for token in tokens:
-            try:
-                by_name.setdefault(available[token].get_name(), token)
-            except Exception:                                 # noqa: BLE001
-                continue
+            token_entry = entry_by_token.get(token)
+            if token_entry is not None:
+                if not token_entry.name_ok:
+                    continue
+                block_name = token_entry.name
+            else:
+                block_name = page_idx.name_of(available[token])
+            by_name.setdefault(block_name, token)
         links: list[tuple[str, str]] = []
         seen_pairs: set[tuple[str, str]] = set()
         session_keys: set[tuple[str, int, str, int]] = set()
@@ -561,10 +567,7 @@ def layout_place(block_ids: str = "", connections: str = "",
     # раскладка и repeated_cell: no: схему не раздуваем.
     classes: dict[str, str] = {}
     for token in tokens:
-        try:
-            classes[token] = available[token].class_name
-        except Exception:                                     # noqa: BLE001
-            continue
+        classes[token] = page_idx.class_of(available[token])
     placer = LayeredPlacer()
     back_channel = 0.0
     repeated_note = "repeated_cell: no"
@@ -622,7 +625,7 @@ def layout_place(block_ids: str = "", connections: str = "",
     # «Сумматора» — 12 px) — это назовёт проверка разметки.
     _shift_to_margin(centers, sizes)
     _snap_centers(centers)
-    flushed = _flush_port_stacks(tokens, centers, sizes, available)
+    flushed = _flush_port_stacks(tokens, centers, sizes, classes)
     for token in tokens:
         available[token].set_center(*centers[token])
 
@@ -655,8 +658,8 @@ def layout_place(block_ids: str = "", connections: str = "",
         dst_token = aliases.get(dst_name, dst_name)
         for token, index, is_output in ((src_token, out_index, True),
                                         (dst_token, in_index, False)):
-            key = (token, index, is_output)
-            if key in offsets or token not in centers:
+            offset_key = (token, index, is_output)
+            if offset_key in offsets or token not in centers:
                 continue
             owner = available.get(token)
             if owner is None:
@@ -664,7 +667,7 @@ def layout_place(block_ids: str = "", connections: str = "",
             try:
                 port = (owner.get_out_port(index) if is_output
                         else owner.get_in_port(index))
-                offsets[key] = port.get_coords()[1] - centers[token][1]
+                offsets[offset_key] = port.get_coords()[1] - centers[token][1]
             except Exception as exc:                          # noqa: BLE001
                 unaligned.append(f"{token}[{index}] ({type(exc).__name__})")
 
@@ -680,7 +683,7 @@ def layout_place(block_ids: str = "", connections: str = "",
         # 02.10.2026: стопка 72/88 разъезжалась на 16/144). Линия к нему
         # может пойти с изломом — это плата за стопку.
         try:
-            dst_class = available[dst_token].class_name
+            dst_class = page_idx.class_of(available[dst_token])
         except Exception:                                     # noqa: BLE001
             dst_class = None
         if dst_class in PORT_STACK_CLASSES:
@@ -728,8 +731,8 @@ def layout_place(block_ids: str = "", connections: str = "",
     # куча переезжает вместе с моделью. Возврат к родителям: то же правило,
     # что у `fit_value_labels` (якорь на 18 px выше левого верхнего угла).
     label_lines: List[str] = []
-    moved_labels = _place_value_labels_after_layout(page, available,
-                                                    graph_text, label_lines)
+    moved_labels = _place_value_labels_after_layout(
+        page, available, graph_text, label_lines, page_idx)
     if moved_labels:
         project.repaint()
         routes += (f"\nПодписи значений подтянуты к блокам: {moved_labels}.")
@@ -770,10 +773,12 @@ def layout_place(block_ids: str = "", connections: str = "",
     placed: set[str] = set()
     placed_names: List[str] = []
     for token in tokens:
-        try:
-            name = available[token].get_name()
-        except Exception:                                     # noqa: BLE001
-            name = str(available[token].id)
+        token_entry = entry_by_token.get(token)
+        if token_entry is not None:
+            name = (token_entry.name if token_entry.name_ok
+                    else str(token_entry.block_id))
+        else:
+            name = page_idx.name_of(available[token])
         placed.add(name)
         placed_names.append(name)
     #: Одноимённые блоки: отчёт называет связи именами, и при повторе пара
@@ -936,19 +941,20 @@ def set_block_center(block: str = "", x: Optional[float] = None,
             "нечего двигать: назовите блок (block, x, y) или пачку "
             "(moves = «блок=200,100; kx_0=400,120»).")
 
+    page_idx = page_index.for_page(page)
     available: dict[str, Block] = {}
-    name_counts: dict[str, int] = {}
-    name_ids: dict[str, list[str]] = {}
-    for current in page.get_blocks():
-        block_id = str(current.id)
-        available[block_id] = current
-        try:
-            current_name = current.get_name()
-        except Exception:                                     # noqa: BLE001
+    entry_by_token: dict[str, "page_index.IndexedBlock"] = {}
+    for entry in page_idx.entries:
+        if entry.block_id is None:
             continue
-        name_counts[current_name] = name_counts.get(current_name, 0) + 1
-        name_ids.setdefault(current_name, []).append(block_id)
-        available[current_name] = current
+        current = entry.block
+        block_id = str(entry.block_id)
+        available[block_id] = current
+        entry_by_token[block_id] = entry
+        if not entry.name_ok:
+            continue
+        available[entry.name] = current
+        entry_by_token[entry.name] = entry
 
     missing = [name for name, _x, _y in order if name not in available]
     if missing:
@@ -961,10 +967,12 @@ def set_block_center(block: str = "", x: Optional[float] = None,
     # словарь по имени молча оставил бы один блок, и ответ не сказал бы,
     # какой именно сдвинут. Ид — различает; его печатает `list_blocks`.
     ambiguous = [name for name, _x, _y in order
-                 if name_counts.get(name, 0) > 1]
+                 if name in available and page_idx.is_ambiguous(name)]
     if ambiguous:
-        details = "; ".join(f"«{name}» — id: {', '.join(name_ids[name])}"
-                            for name in ambiguous)
+        details = "; ".join(
+            f"«{name}» {EM_DASH} id: "
+            f"{', '.join(str(item) for item in page_idx.name_ids(name))}"
+            for name in ambiguous)
         raise ToolError(
             f"имя называют несколько блоков: {details} — адресуйте нужный "
             f"числовым id: имя не различает их, ничего не перемещено.")
@@ -979,10 +987,12 @@ def set_block_center(block: str = "", x: Optional[float] = None,
         except Exception:                                     # noqa: BLE001
             before = None
         target.set_center(cx, cy)
-        try:
-            moved_names.add(target.get_name())
-        except Exception:                                     # noqa: BLE001
-            moved_names.add(str(target.id))
+        token_entry = entry_by_token.get(name)
+        if token_entry is not None:
+            moved_names.add(token_entry.name if token_entry.name_ok
+                            else str(token_entry.block_id))
+        else:
+            moved_names.add(page_idx.name_of(target))
         move = (f"({before[0]:g}, {before[1]:g}) → ({cx:g}, {cy:g})"
                 if before is not None else
                 f"(центр до не прочитан) → ({cx:g}, {cy:g})")

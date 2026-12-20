@@ -15,7 +15,7 @@ from simintech_api import language as language_api
 from simintech_api.constants import SUPPORTED_COM_BLOCK_CLASSES
 from simintech_api.model_ir import ModelQueryError, load_default_contracts
 
-from . import catalog, sandbox, skills
+from . import capabilities, catalog, sandbox, skills
 from .app import mcp
 from .rules import NPORT_BLOCK_WIDTH, PORT_MARGIN, PORT_ROW_HEIGHT
 from .tools import blocks as blocks_tools
@@ -44,6 +44,21 @@ def _catalog_order(classes: List[str]) -> List[str]:
     """
     supported = set(classes) & SUPPORTED_COM_BLOCK_CLASSES
     return sorted(supported) + sorted(set(classes) - SUPPORTED_COM_BLOCK_CLASSES)
+
+
+@mcp.resource("simintech://capabilities")
+def resource_capabilities() -> str:
+    """Возможности сред исполнения: COM, CLI, скрипты, файлы.
+
+    Отвечает на вопрос, каким механизмом доступна операция и почему COM
+    остается обязательным для живого проекта, `TDataDescriptor` и пошагового
+    контроля. Тот же текст используется инструментами выбора механизма.
+    """
+    try:
+        report = capabilities.capabilities_report()
+        return report if isinstance(report, str) else str(report)
+    except Exception as exc:                                  # noqa: BLE001
+        return f"ERROR: отчет о возможностях недоступен: {exc}"
 
 
 @mcp.resource("simintech://status")

@@ -13,6 +13,8 @@ import re
 from simintech_api import Block, Page
 from simintech_api.catalog import NON_BLOCK_CLASSES
 
+from .. import page_index
+
 
 #: Длинное тире в текстах ответа: кодовая точка задана escape, чтобы файл не
 #: содержал символа U+2014 (правило репозитория), а прежний вывод не менялся.
@@ -128,12 +130,10 @@ def model_frame(page: Page) -> "tuple[float, float, float, float] | None":
     """
     left = top = None
     right = bottom = None
-    for block in page.get_blocks():
-        try:
-            if block.class_name in LABEL_CLASSES:
-                continue
-        except Exception:                                     # noqa: BLE001
-            pass
+    for entry in page_index.for_page(page).entries:
+        if entry.class_name in LABEL_CLASSES:
+            continue
+        block = entry.block
         try:
             size = block.get_size()
             rect = rect_of(block.get_points(), size) if size else None
@@ -169,16 +169,11 @@ def page_rects(
     """
     rects: list[tuple[str, tuple[float, float, float, float]]] = []
     no_geometry: list[str] = []
-    for block in page.get_blocks():
-        try:
-            name = block.get_name()
-        except Exception:                                     # noqa: BLE001
-            name = str(block.id)
-        try:
-            if block.class_name in LABEL_CLASSES:
-                continue
-        except Exception:                                     # noqa: BLE001
-            pass
+    for entry in page_index.for_page(page).entries:
+        name = entry.name if entry.name_ok else str(entry.block_id)
+        if entry.class_name in LABEL_CLASSES:
+            continue
+        block = entry.block
         try:
             size = block.get_size()
         except Exception:                                     # noqa: BLE001
@@ -285,7 +280,7 @@ def routing_problems(
     if not wires or not rects:
         return None
     try:
-        total = len(page.get_wires())
+        total = len(page_index.for_page(page).wire_ids())
     except Exception:                                         # noqa: BLE001
         total = None
     return audit_routing_segments(rects, wires), len(wires), total

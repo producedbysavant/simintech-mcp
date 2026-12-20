@@ -45,7 +45,7 @@ from simintech_api.script_probe import (
     OUTCOME_SECTION_NOT_RUN,
 )
 
-from .. import runtime, sandbox, session
+from .. import page_index, runtime, sandbox, session
 from ..app import mcp
 from ..rules import (ALGORITHM_TABLE_CLASSES, NPORT_BLOCK_WIDTH, NPORT_PARAM,
                      NPORT_SIZE_CLASSES, PORT_HEIGHT_CLASSES, PORT_ROW_HEIGHT,
@@ -371,18 +371,13 @@ def check_model_layout() -> str:
     port_blocks: List[Tuple[str, int]] = []
     port_skipped: List[str] = []
     outside_sheet: List[str] = []
-    for block in page.get_blocks():
-        try:
-            name = block.get_name()
-        except Exception:                                      # noqa: BLE001
-            name = str(block.id)
-        class_name = ""
-        try:
-            class_name = str(block.class_name).strip()
-            if class_name in LABEL_CLASSES:
-                continue
-        except Exception:                                      # noqa: BLE001
-            pass
+    page_idx = page_index.for_page(page)
+    for entry in page_idx.entries:
+        block = entry.block
+        name = entry.name if entry.name_ok else str(entry.block_id)
+        class_name = entry.class_name.strip()
+        if class_name in LABEL_CLASSES:
+            continue
         # Размер читается ДО габарита: габарит строится как центр(Points) ±
         # size/2 (замер 02.10.2026 — min/max полилинии габаритом не является).
         try:
@@ -530,8 +525,7 @@ def check_model_layout() -> str:
 
     # ── Слой контура: пустые порты и концы линий ───────────────────
     try:
-        wires = page.get_wires()
-        wire_ids = [int(wire.id) for wire in wires]
+        wire_ids = list(page_idx.wire_ids())
     except Exception as exc:                                   # noqa: BLE001
         raise ToolError(
             f"перечислить линии страницы не удалось: {type(exc).__name__}: "
@@ -842,11 +836,10 @@ def audit_routing() -> str:
     page = project.get_current_page()
 
     rects: List[Tuple[str, Tuple[float, float, float, float]]] = []
-    for block in page.get_blocks():
-        try:
-            name = block.get_name()
-        except Exception:                                      # noqa: BLE001
-            name = str(block.id)
+    page_idx = page_index.for_page(page)
+    for entry in page_idx.entries:
+        block = entry.block
+        name = entry.name if entry.name_ok else str(entry.block_id)
         try:
             size = block.get_size()
         except Exception:                                      # noqa: BLE001
@@ -859,7 +852,7 @@ def audit_routing() -> str:
             rects.append((name, rect))
 
     try:
-        wire_ids = [int(wire.id) for wire in page.get_wires()]
+        wire_ids = list(page_idx.wire_ids())
     except Exception as exc:                                   # noqa: BLE001
         raise ToolError(
             f"перечислить линии страницы не удалось: {type(exc).__name__}: "

@@ -1503,3 +1503,122 @@ async def test_list_wires_refuses_when_enumeration_fails(monkeypatch):
     text = await _error("list_wires", {})
 
     assert "ComCallError" in text
+
+
+# ─── PageIndex в связевых чтениях ────────────────────────────────────────────
+
+
+class _PageScanCounter:
+    """Страница с блоками, считающая сканы `get_blocks`."""
+
+    def __init__(self, blocks):
+        self._blocks = list(blocks)
+        self.get_blocks_calls = 0
+
+    def get_blocks(self):
+        self.get_blocks_calls += 1
+        return list(self._blocks)
+
+    def find_block(self, name):
+        return next((item for item in self._blocks
+                     if item.get_name() == name), None)
+
+    def get_wires(self):
+        return []
+
+
+class _WireCachePage(_PageScanCounter):
+    """Страница с линиями для проверки кэша `list_wires`."""
+
+    def __init__(self, wire_ids):
+        super().__init__([_PlacedBlock("k_0", 1)])
+        self.id = 31
+        self._wires = [_FakeWire(wire_id) for wire_id in wire_ids]
+        self.get_wires_calls = 0
+
+    def get_wires(self):
+        self.get_wires_calls += 1
+        return list(self._wires)
+
+
+class _PageProject:
+    id = 7
+
+    def __init__(self, page):
+        self._page = page
+
+    def get_main_page(self):
+        return self._page
+
+
+def test_check_wire_endpoints_uses_one_scan_and_name_priority(monkeypatch):
+    from simintech_mcp import page_index
+    from simintech_mcp.tools.wires import check_wire_endpoints
+
+    named_five = _PortCountBlock("5", 99, out_ports=1, in_ports=1)
+    by_id = _PortCountBlock("other", 5, out_ports=0, in_ports=0)
+    page = _PageScanCounter([named_five, by_id])
+    page_index.clear()
+    monkeypatch.setattr(session, "_project", _PageProject(page))
+    monkeypatch.setattr(session, "_client", None)
+
+    assert check_wire_endpoints([("5", 0, "5", 0)]) == []
+    assert check_wire_endpoints([("5", 0, "99", 0)]) == []
+    assert page.get_blocks_calls == 1
+
+
+@pytest.mark.anyio
+async def test_list_wires_uses_page_index_cache(monkeypatch):
+    from simintech_mcp import page_index
+
+    page = _WireCachePage([11, 12])
+    page_index.clear()
+    monkeypatch.setattr(session, "_project", _PageProject(page))
+    monkeypatch.setattr(session, "_client", None)
+
+    first = _text(await mcp.call_tool("list_wires", {}))
+    second = _text(await mcp.call_tool("list_wires", {}))
+
+    assert "Линий связи: 2" in first
+    assert "блоков на странице: 1" in first
+    assert first == second
+    assert page.get_blocks_calls == 1
+    assert page.get_wires_calls == 1
+
+
+def test_block_caption_reads_name_from_index_once(monkeypatch):
+    from simintech_mcp import page_index
+    from simintech_mcp.tools.wires import _block_caption
+
+    class _CountingBlock(_PlacedBlock):
+        def __init__(self, name, block_id):
+            super().__init__(name, block_id)
+            self.name_reads = 0
+
+        def get_name(self):
+            self.name_reads += 1
+            return super().get_name()
+
+    block = _CountingBlock("kx_0", 2)
+    page = _PageScanCounter([block])
+    page_index.clear()
+
+    assert _block_caption(page, 2) == "'kx_0' (id=2)"
+    assert _block_caption(page, 2) == "'kx_0' (id=2)"
+    assert _block_caption(page, 7) == \
+        "id=7 (имя среди блоков страницы не найдено)"
+    assert block.name_reads == 1
+    assert page.get_blocks_calls == 1
+
+
+def test_page_wire_ids_stays_fresh_not_cached(monkeypatch):
+    from simintech_mcp import page_index
+    from simintech_mcp.tools.wires import _page_wire_ids
+
+    page = _WireCachePage([11])
+    page_index.clear()
+    index = page_index.for_page(page)
+    assert index.wire_ids() == (11,)
+    page._wires.append(_FakeWire(12))
+
+    assert _page_wire_ids(page) == [11, 12], "перечисление линий закэшировано"
