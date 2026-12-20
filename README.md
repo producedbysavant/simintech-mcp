@@ -110,7 +110,7 @@ pip install -e ".[test]"
 Зависимость `simintech-api` берётся из
 [`simintech-code`](https://github.com/producedbysavant/simintech-code) по
 ревизии: сейчас это вершина ветки `feat/headless-cli-p0`
-(`@fdfe71c760ff8b8dd8f103d9b5f99ae58faaf053`): единый headless-исполнитель
+(`@b84e2c6fb6a3499c2d7ab9724508d69de67eb0c7`): единый headless-исполнитель
 `simintech_api.headless` (аренда профиля, Job/группа процессов, изолированная
 рабочая копия, журнал и независимая проверка результата), необязательная
 группа `com` с `comtypes` и адаптеры CLI/SDB. Ревизия отправлена в origin и

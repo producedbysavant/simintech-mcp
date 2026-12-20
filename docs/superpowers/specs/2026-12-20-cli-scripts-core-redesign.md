@@ -599,7 +599,7 @@ COM `SetPageScript` или GUI), скрипт блока «Язык програ
   подтвержденные unit-тестами P01. Живые COM-маршруты и CLI-запуск
   `mmain.exe` остаются `unverified` до стендовых Windows-проб.
 - Пин `simintech-api` обновлен на
-  `fdfe71c760ff8b8dd8f103d9b5f99ae58faaf053` (вершина `feat/headless-cli-p0`),
+  `b84e2c6fb6a3499c2d7ab9724508d69de67eb0c7` (вершина `feat/headless-cli-p0`),
   якорь `# sha:` и история пинов обновлены. Необязательная группа MCP `com`
   ссылается на `simintech-api[com]` с той же ревизией; базовые файловые и
   CLI-инструменты работают без `comtypes`, а отказ `COMClient.connect()` без
