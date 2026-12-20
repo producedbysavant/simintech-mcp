@@ -561,7 +561,8 @@ def test_cli_engine_refuses_process_in_file_before_mmain(
     monkeypatch.setattr(cli_engine, "find_mmain", record("find_mmain"))
     monkeypatch.setattr(cli_engine, "stage_project_copy",
                         record("stage_project_copy"))
-    monkeypatch.setattr(cli_engine, "_execute", record("_execute"))
+    monkeypatch.setattr(cli_engine, "HeadlessExecutor",
+                        record("HeadlessExecutor"))
 
     for call in (
         lambda: cli_engine.convert_project(str(project), str(out)),
@@ -584,15 +585,21 @@ def test_cli_route_allowed_with_fake_runner_no_com(
     _set_env(monkeypatch, backend=backend, no_com=no_com)
     guard = _Guard(monkeypatch).install()
     monkeypatch.setattr(session, "_client", None)
-    project = tmp_path / "model.prt"
+    src = tmp_path / "src"
+    src.mkdir()
+    project = src / "model.prt"
     project.write_bytes(b"PRT")
-    out = tmp_path / "model.xprt"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "model.xprt"
     calls: List[List[str]] = []
 
     def runner(cmd: List[str], timeout: Any = None, **kwargs: Any) -> Any:
         calls.append(list(cmd))
         target = cmd[cmd.index("/saveas") + 1]
-        Path(target).write_text("<project/>", encoding="utf-8")
+        Path(target).write_text(
+            "<Header><project><page/></project></Header>",
+            encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(cli_engine, "DEFAULT_RUNNER", runner)
@@ -602,8 +609,10 @@ def test_cli_route_allowed_with_fake_runner_no_com(
         project_path=str(project), output_path=str(out))
 
     assert "Проект конвертирован" in text
+    assert "verified" in text
     assert out.is_file()
-    assert calls and "/saveas" in calls[0] and str(out) in calls[0]
+    assert calls and "/saveas" in calls[0]
+    assert str(out) not in calls[0]
     assert guard.violations == []
     assert "DEFAULT_RUNNER" not in guard.violations
 
@@ -789,19 +798,27 @@ def test_doctor_installation_not_verified_without_launch(monkeypatch):
 
 
 def test_ensure_client_refuses_busy_profile_before_create(monkeypatch):
+    from simintech_api.headless import ProfileBusyError
+
     _set_env(monkeypatch, backend="com")
     guard = _Guard(monkeypatch).install()
     monkeypatch.setattr(session, "_client", None)
 
-    def busy(*args: Any, **kwargs: Any) -> None:
-        raise ToolError("COM-сессия занята другим клиентом")
+    class _BusyClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.created = True
 
-    monkeypatch.setattr(com_mutex, "acquire", busy)
+        def connect(self) -> Any:
+            raise ProfileBusyError(holder_pid=4242)
 
-    with pytest.raises(ToolError, match="занята другим клиентом"):
+    monkeypatch.setattr(session, "COMClient", _BusyClient)
+
+    with pytest.raises(ToolError, match="занята другим клиентом") as excinfo:
         session.ensure_client()
 
+    assert "4242" in str(excinfo.value)
     assert guard.violations == []
+    assert session.current_client() is None
 
 
 # ─── shutdown_server без COM ──────────────────────────────────────

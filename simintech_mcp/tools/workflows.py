@@ -327,6 +327,18 @@ def doctor(connect: bool = False) -> str:
             "активной живой сессии нет; профиль не проверялся без запуска "
             "SimInTech")
 
+    workspace = execution.workspace_snapshot().get("latest")
+    if workspace:
+        add("workspace", "OK",
+            f"{workspace.get('origin_name') or 'файл'}: "
+            f"revision={workspace.get('revision') or '?'}, "
+            f"content_hash={workspace.get('content_hash') or '?'}, "
+            f"dirty={bool(workspace.get('dirty'))}, "
+            f"state={workspace.get('state') or 'clean'}, "
+            f"live={workspace.get('live', 'unverified')}")
+    else:
+        add("workspace", "WARN",
+            "рабочих пространств нет; live-состояние: unverified")
     project = session.current_project()
     add("project", "OK" if project is not None else "WARN",
         "проект открыт" if project is not None else "проекта нет")

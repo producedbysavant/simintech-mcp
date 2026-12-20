@@ -83,6 +83,12 @@ def _com_session_active() -> bool:
     except Exception:                                         # noqa: BLE001
         pass
     try:
+        from . import session as _session_lock
+        if _session_lock.profile_lock_held():
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    try:
         from . import com_mutex
         if com_mutex.is_held():
             return True
@@ -340,7 +346,8 @@ def _force_rescue() -> str:
     try:
         from . import com_mutex
 
-        if com_mutex.held_by_other_thread():
+        if (_session.profile_lock_held_by_other_thread()
+                or com_mutex.held_by_other_thread()):
             lock_note = (
                 " Замок COM-сессии остаётся за этим процессом: его держит "
                 "зависший COM-поток, и отпустить его из спасательного "

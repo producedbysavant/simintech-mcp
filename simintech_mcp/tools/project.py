@@ -13,7 +13,7 @@ from typing import Optional
 from fastmcp.exceptions import ToolError
 from simintech_api import Project
 
-from .. import com_mutex, execution, runtime, session
+from .. import execution, runtime, session
 from ..app import mcp
 
 from .project_save import (
@@ -119,6 +119,21 @@ def status() -> str:
         lines.append(f"COM-сессия небезопасна: {state['degraded']}")
     if state["lock_held"]:
         lines.append("Замок COM-сессии удерживается этим процессом")
+    workspace = execution.workspace_snapshot().get("latest")
+    if workspace:
+        lines.append(
+            f"Рабочая ревизия: {workspace.get('origin_name') or 'файл'} "
+            f"({workspace.get('origin_path')})")
+        lines.append(
+            f"  revision={workspace.get('revision') or '?'}, "
+            f"content_hash={workspace.get('content_hash') or '?'}, "
+            f"dirty={bool(workspace.get('dirty'))}, "
+            f"state={workspace.get('state') or 'clean'}, "
+            f"live={workspace.get('live', 'unverified')}")
+    else:
+        lines.append(
+            "Рабочих пространств нет; live-состояние: unverified "
+            "(COM не опрашивался)")
     return "\n".join(lines)
 
 
@@ -168,7 +183,7 @@ def disconnect() -> str:
     session.clear_com_degraded()
     if (session.current_client() is None and session.current_project() is None
             and session.current_pack() is None):
-        if com_mutex.is_held():
+        if session.profile_lock_held():
             return ("Без изменений: соединения не было - сбрасывать нечего. "
                     "Замок COM-сессии остаётся за этим процессом: очистка "
                     "ранее не подтверждена, новый запуск заблокирован до "

@@ -14,6 +14,40 @@ import sys
 
 import pytest
 
+
+class _InMemoryMutexBackend:
+    """Тестовый бэкенд аренды профиля: без Win32-мьютекса и чужих процессов."""
+
+    def __init__(self) -> None:
+        self.owner = None
+        self.waits = 0
+        self.releases = 0
+
+    def supported(self) -> bool:
+        return True
+
+    def create(self, name: str):
+        del name
+        return 1
+
+    def wait(self, handle: int, timeout_ms: int) -> int:
+        del handle, timeout_ms
+        self.waits += 1
+        if self.owner is not None:
+            return 0x102
+        self.owner = 1
+        return 0x0
+
+    def release(self, handle: int) -> bool:
+        del handle
+        self.releases += 1
+        self.owner = None
+        return True
+
+    def close(self, handle: int) -> None:
+        del handle
+
+
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.join(_ROOT, "scripts"))
@@ -39,3 +73,30 @@ def _clear_session_file_stamps():
     yield
     session._known_stamps.clear()
     session._project_stamp = previous
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_headless(tmp_path, tmp_path_factory, monkeypatch):
+    """CLI/headless операции тестов не трогают общие каталоги и мьютекс."""
+    txn_root = tmp_path_factory.mktemp("txn")
+    artifacts_root = tmp_path_factory.mktemp("artifacts")
+    monkeypatch.setenv("SIMINTECH_TXN_ROOT", str(txn_root))
+    monkeypatch.setenv("SIMINTECH_ARTIFACTS_DIR", str(artifacts_root))
+    from simintech_mcp import cli_engine
+    from simintech_mcp.execution import workspaces
+    from simintech_api.headless import profile as profile_mod
+
+    previous_overrides = dict(cli_engine._CONFIG_OVERRIDES)
+    cli_engine._CONFIG_OVERRIDES.update({
+        "mutex_backend": _InMemoryMutexBackend(),
+        "profile_owner_file": str(tmp_path / "profile.owner"),
+        "profile_state_file": str(tmp_path / "profile.state.json"),
+    })
+    previous_owner = profile_mod._process_owner
+    profile_mod._process_owner = None
+    workspaces.registry().clear()
+    yield
+    workspaces.registry().clear()
+    profile_mod._process_owner = previous_owner
+    cli_engine._CONFIG_OVERRIDES.clear()
+    cli_engine._CONFIG_OVERRIDES.update(previous_overrides)

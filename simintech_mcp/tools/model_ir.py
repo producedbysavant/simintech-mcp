@@ -35,6 +35,7 @@ from simintech_api.model_ir.graph import coverage_dict
 from simintech_api.topology import parse_topology
 
 from .. import experiment_ledger, model_store, runtime, session, sandbox
+from ..execution import workspaces
 from ..contracts import check_model_contracts
 from ..app import mcp
 from ..project_snapshot import ProjectSnapshot
@@ -136,6 +137,18 @@ def read_model(path: str, sources: List[str],
             raise ToolError(
                 f"путь {Path(path).name} задаёт источник {inferred}, "
                 f"а sources={sources}")
+        name = Path(path).name
+        if inferred == "xprt":
+            resolved = sandbox.resolve_output_path(path)
+            snapshot = workspaces.verified_snapshot_for_path(resolved)
+            if snapshot is not None:
+                cached, _revision = snapshot
+                if len(cached) > MAX_MODEL_BYTES:
+                    raise ToolError(
+                        f"файл {name} больше {MAX_MODEL_BYTES} байт")
+                model = parse_xprt(cached, source_name=name)
+                built = build_model_ir(xprt=model, strict=strict)
+                return built, False, None
         data, truncated, error = sandbox.load_result_file(
             path, MAX_MODEL_BYTES, sandbox.MISSING_PROJECT_FILE)
         if error:
@@ -143,7 +156,6 @@ def read_model(path: str, sources: List[str],
         if truncated:
             raise ToolError(
                 f"файл {Path(path).name} больше {MAX_MODEL_BYTES} байт")
-        name = Path(path).name
         if inferred == "xprt":
             model = parse_xprt(data, source_name=name)
             built = build_model_ir(xprt=model, strict=strict)
@@ -307,6 +319,18 @@ def load_model(path: str = "",
     model, bound, project_id = read_model(path, chosen, strict)
     ref = model_store.store(model, bound=bound, project_id=project_id)
     extra_hints: List[str] = []
+    if path:
+        try:
+            resolved_path = sandbox.resolve_output_path(path)
+        except ToolError:
+            resolved_path = ""
+        revision = workspaces.revision_for_path(resolved_path)
+        if revision is not None:
+            extra_hints.append(
+                f"снимок согласован с рабочей ревизией "
+                f"{revision.revision[:16]} "
+                f"(content_hash {revision.content_hash[:12]}), "
+                f"live=unverified")
     if not path and session.file_changed_on_disk() is True:
         extra_hints.append(
             "файл проекта изменён на диске после открытия: снимок IR может "

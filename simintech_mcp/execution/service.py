@@ -181,6 +181,13 @@ def _ownership_value(ownership: Any) -> Optional[str]:
     return str(value)
 
 
+def workspace_snapshot() -> Dict[str, Any]:
+    """Пассивная сводка рабочих ревизий без COM и без запуска процессов."""
+    from . import workspaces
+
+    return workspaces.workspace_summary()
+
+
 def session_snapshot() -> Dict[str, Any]:
     """Пассивное состояние сессии без пробного COM-вызова."""
     from .. import com_mutex, session
@@ -206,9 +213,12 @@ def session_snapshot() -> Dict[str, Any]:
         unsaved = False
     held = False
     try:
-        held = com_mutex.is_held()
+        held = session.profile_lock_held()
     except Exception:                                         # noqa: BLE001
-        held = False
+        try:
+            held = com_mutex.is_held()
+        except Exception:                                     # noqa: BLE001
+            held = False
     return {
         "has_client": client is not None,
         "client_pid": (getattr(client, "session_pid", None)
@@ -249,4 +259,5 @@ __all__ = [
     "require_process_launch",
     "session_snapshot",
     "validate_configuration",
+    "workspace_snapshot",
 ]

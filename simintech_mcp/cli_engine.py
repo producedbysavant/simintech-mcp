@@ -1,76 +1,99 @@
-"""Безопасный headless-раннер mmain.exe без обязательного COM.
+"""Тонкий MCP-адаптер над общим headless-исполнителем `simintech_api`.
 
-Модуль запускает `mmain.exe /silentmode` на копии проекта рядом с исходником
-(`<stem>.sitmcp-<opid>.prt`) вместе с существующими `.mgr`/`.db`, проверяет
-аргументы и пути до запуска, собирает логи и артефакты, декодирует вывод
-Windows-кодировок и классифицирует коды выхода Windows/NTSTATUS.
-
-Успех определяется артефактом или маркером, а не только кодом возврата:
-`mstarter` возвращает 0 до исполнения, а `mmain.exe` может завершиться
-`0xC0000005`/`0xC000041D` уже после записи результата. Поэтому ненулевой
-аварийный код при готовом артефакте дает успех с предупреждением, а нулевой
-код без артефакта - отказ.
-
-Модуль опирается только на стандартную библиотеку: реальный `mmain.exe` в
-unit-тестах не запускается, а низкоуровневый запуск подменяется
-`run_callable` или `DEFAULT_RUNNER`.
+Единый путь запуска `mmain.exe` живёт в библиотеке
+`simintech_api.headless`: там аренда профиля, Job Object/группа процессов,
+рабочая копия, журнал, независимая проверка результата и публикация. Здесь
+остаются только совместимый публичный API прежнего движка, перевод
+результатов и ошибок в вид MCP и шов подмены процесса для unit-тестов.
+Собственного `subprocess`/Popen, профильного замка или Job-кода в модуле нет.
 """
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
-import math
 import os
-import re
-import secrets
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
+from simintech_api import headless as _headless
+from simintech_api.headless import (
+    MAX_MACRO_BYTES,
+    PACKMACROS_STATUS,
+    PACKMACROS_WARNING,
+    PROJMACROS_STATUS,
+    PROJMACROS_WARNING,
+    SILENT_MODE,
+    CleanupError,
+    CleanupStatus,
+    CliArtifactError,
+    CliError,
+    CliTimeoutError,
+    CliValidationError,
+    ConvertProjectRequest,
+    EffectStatus,
+    ExecutionLimits,
+    ExitCodeInfo,
+    HeadlessConfig,
+    HeadlessExecutor,
+    HeadlessError,
+    JournalError,
+    MacroToken,
+    MmainNotFoundError,
+    OperationResult,
+    OwnershipUnknownError,
+    ProcessLaunchError,
+    ProcessOutcome,
+    ProcessStatus,
+    ProfileBusyError,
+    ReconciliationRequiredError,
+    RunMacroRequest,
+    RunProjectRequest,
+    SaveAsRequest,
+    SpawnRequest,
+    StagedTree,
+    WorkspacePolicy,
+    build_generate_code_command,
+    build_load_restart_command,
+    build_macro_command,
+    build_open_project_command,
+    build_pack_macro_command,
+    build_project_macro_command,
+    build_run_project_command,
+    build_run_step_command,
+    build_save_as_command,
+    build_save_restart_command,
+    classify_exit_code,
+    decode_output,
+    default_artifacts_dir as _headless_default_artifacts_dir,
+    find_mmain,
+    format_number,
+    generate_opid,
+    validate_arg,
+    validate_macro_text,
+    validate_name,
+    validate_opid,
+    validate_path_arg,
+    validate_positive_number,
+)
+from simintech_api.headless.process import ProcessRunner
+from simintech_api.headless.workspace import is_within
 
-# ─── Исключения ───────────────────────────────────────────────────
+from .execution.workspaces import default_workspace_policy
 
-class CliError(Exception):
-    """Ошибка CLI-движка: запуск, проверка или артефакт."""
+#: Шов подмены конфигурации исполнителя для unit-тестов: значения
+#: `HeadlessConfig` (например, `process_factory`, `platform`,
+#: `mutex_backend`, `profile_owner_file`, `txn_root`). В production пуст.
+_CONFIG_OVERRIDES: Dict[str, Any] = {}
 
-
-class CliValidationError(CliError, ValueError):
-    """Аргумент, имя или путь небезопасны для командной строки mmain.exe."""
-
-
-class MmainNotFoundError(CliError, FileNotFoundError):
-    """Исполняемый файл mmain.exe не найден."""
+#: Прежний шов запуска: `(cmd, timeout=...) -> CompletedProcess/ProcessOutput`.
+DEFAULT_RUNNER: Optional[Callable[..., Any]] = None
 
 
-class CliTimeoutError(CliError, TimeoutError):
-    """mmain.exe не завершился за отведенное время."""
-
-    def __init__(self, message: str, *, stdout: str = "", stderr: str = "",
-                 command: Sequence[str] = ()) -> None:
-        self.stdout = stdout
-        self.stderr = stderr
-        self.command = tuple(command)
-        super().__init__(message)
-
-
-class CliArtifactError(CliError):
-    """Ожидаемый артефакт или маркер не создан (или не обновлен)."""
-
+# ─── Барьер режима и поиск mmain ──────────────────────────────────
 
 def _require_process_launch(operation: str) -> None:
-    """Барьер режима до поиска mmain.exe, копирования и любого Popen.
-
-    Проверка срабатывает и при прямом вызове движка, а не только в
-    MCP-инструменте: в режиме ``file`` запуск SimInTech запрещён, а при
-    активной живой COM-сессии общий профиль занят чужим процессом.
-    """
+    """Барьер режима до поиска mmain.exe, копирования и любого запуска."""
     from .execution import (
         PolicyRefusal,
         PolicyRefusalInfo,
@@ -81,7 +104,7 @@ def _require_process_launch(operation: str) -> None:
     require_process_launch(operation)
     try:
         from . import session as _session
-        client = _session.current_client()
+        client: Any = cast(Any, _session.current_client())  # pyright: ignore
     except Exception:                                         # noqa: BLE001
         client = None
     if client is not None:
@@ -98,367 +121,32 @@ def _require_process_launch(operation: str) -> None:
         ))
 
 
-# ─── Коды выхода ──────────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class ExitCodeInfo:
-    """Разобранный код возврата процесса."""
-
-    code: int
-    name: str
-    description: str
-    ok: bool
-    crash: bool
-
-    @property
-    def is_success(self) -> bool:
-        return self.ok
-
-    @property
-    def is_crash(self) -> bool:
-        return self.crash
-
-    def __str__(self) -> str:
-        return self.description
+def require_process_launch(operation: str) -> None:
+    """Публичная проверка барьера для обработчиков MCP."""
+    _require_process_launch(operation)
 
 
-#: Известные коды NTSTATUS и обычные коды возврата.
-_EXIT_CODES: Dict[int, Tuple[str, str, bool, bool]] = {
-    0x00000000: ("ok", "успешное завершение (0)", True, False),
-    0x00000001: ("error", "ошибка общего вида (код 1)", False, False),
-    0xC0000005: (
-        "access_violation",
-        "нарушение доступа (Access Violation, 0xC0000005)",
-        False,
-        True,
-    ),
-    0xC000041D: (
-        "fatal_callback",
-        "фатальное исключение обратного вызова (0xC000041D)",
-        False,
-        True,
-    ),
-    0xC0000409: (
-        "stack_buffer_overrun",
-        "переполнение буфера стека (0xC0000409)",
-        False,
-        True,
-    ),
-    0xC000000D: (
-        "invalid_parameter",
-        "неверный параметр (0xC000000D)",
-        False,
-        True,
-    ),
-    0xC000001D: (
-        "illegal_instruction",
-        "недопустимая инструкция (0xC000001D)",
-        False,
-        True,
-    ),
-    0xC0000135: (
-        "dll_not_found",
-        "не найдена библиотека DLL (0xC0000135)",
-        False,
-        True,
-    ),
-    0xC0000142: (
-        "dll_init_failed",
-        "сбой инициализации DLL (0xC0000142)",
-        False,
-        True,
-    ),
-    0x80000003: (
-        "breakpoint",
-        "аварийная точка останова (0x80000003)",
-        False,
-        True,
-    ),
-    0xE0434352: (
-        "dotnet_exception",
-        "исключение .NET (0xE0434352)",
-        False,
-        True,
-    ),
-}
-
-
-def _normalize_exit_code(returncode: int) -> int:
-    """Привести код к unsigned 32 битам (Windows может отдать знаковый)."""
-    return int(returncode) & 0xFFFFFFFF
-
-
-def classify_exit_code(returncode: int) -> ExitCodeInfo:
-    """Классифицировать код возврата mmain.exe, включая NTSTATUS-аварии."""
-    code = _normalize_exit_code(returncode)
-    known = _EXIT_CODES.get(code)
-    if known is not None:
-        name, description, ok, crash = known
-        return ExitCodeInfo(code=code, name=name, description=description,
-                            ok=ok, crash=crash)
-    if code == 0:
-        return ExitCodeInfo(
-            code=0, name="ok",
-            description="успешное завершение (0)", ok=True, crash=False)
-    if code >= 0x80000000:
-        return ExitCodeInfo(
-            code=code, name=f"ntstatus_{code:08x}",
-            description=f"аварийный код NTSTATUS {code:#010x}",
-            ok=False, crash=True)
-    return ExitCodeInfo(
-        code=code, name=f"exit_{code}",
-        description=f"ненулевой код возврата {code}",
-        ok=False, crash=False)
-
-
-# ─── Декодирование вывода ─────────────────────────────────────────
-
-_COMMON_TEXT = set(
-    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "abcdefghijklmnopqrstuvwxyz"
-    "0123456789 .,:;!?-+*/=()[]{}\"'"
-    "\n\r\t"
-)
-
-
-def _decode_score(text: str) -> int:
-    return sum(1 for ch in text if ch in _COMMON_TEXT)
-
-
-def decode_output(data: Any) -> str:
-    """Декодировать вывод mmain.exe: UTF-8, затем cp1251 или cp866.
-
-    UTF-8 проверяется первым: многобайтовые последовательности UTF-8 почти
-    всегда неверны как cp1251/cp866. Между cp1251 и cp866 выбор идет по
-    правдоподобию текста: обе однобайтовые кодировки декодируют одни и те же
-    байты, но неверная дает редкие знаки вместо букв.
-    """
-    if data is None:
-        return ""
-    if isinstance(data, str):
-        return data
-    raw = bytes(data)
-    try:
-        return raw.decode("utf-8")
-    except (UnicodeDecodeError, LookupError):
-        pass
-    variants: List[Tuple[int, str]] = []
-    for encoding in ("cp1251", "cp866"):
-        try:
-            text = raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            text = raw.decode(encoding, errors="replace")
-        variants.append((_decode_score(text), text))
-    # При равном счете предпочтение отдается cp1251 (родная кодировка
-    # русской Windows и справки SimInTech).
-    if variants[0][0] >= variants[1][0]:
-        return variants[0][1]
-    return variants[1][1]
-
-
-def _as_bytes(value: Any) -> bytes:
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, bytearray):
-        return bytes(value)
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return str(value).encode("utf-8")
-
-
-# ─── Проверка аргументов и имен ───────────────────────────────────
-
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
-_OPID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-#: Максимальная длина текста макроса (защита от случайной огромной записи).
-MAX_MACRO_BYTES = 256 * 1024
-
-#: Кавычки, которые mmain.exe или оболочка могут понять как синтаксис.
-_QUOTES = ("\"", "'", "`")
-
-
-def _is_number(text: str) -> bool:
-    try:
-        value = float(text.replace(",", "."))
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(value)
-
-
-def _check_common(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise CliValidationError(f"{name}: ожидается непустая строка")
-    for ch in value:
-        if ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
-            raise CliValidationError(
-                f"{name}: пробелы и управляющие символы недопустимы "
-                f"для mmain.exe: {value!r}")
-        if ch in _QUOTES:
-            raise CliValidationError(
-                f"{name}: кавычки недопустимы для mmain.exe: {value!r}")
-    return value
-
-
-def validate_arg(value: str, name: str = "arg", *,
-                 option_like: bool = False) -> str:
-    """Проверить значение аргумента командной строки mmain.exe.
-
-    Пробелы, кавычки и управляющие символы запрещены: mmain.exe разбирает
-    собственную командную строку, и такой символ превратил бы значение в
-    дополнительные опции. При `option_like=True` запрещены ведущие `/` и
-    `-`, кроме чисел (отрицательное число опцией не является).
-    """
-    text = _check_common(value, name)
-    if option_like and text.startswith(("/", "-")) and not _is_number(text):
-        raise CliValidationError(
-            f"{name}: значение не должно начинаться с '/' или '-' "
-            f"(будет принято за опцию mmain.exe): {value!r}")
-    return text
-
-
-def validate_path_arg(value: str, name: str = "path") -> str:
-    """Проверить путь-аргумент mmain.exe: пробелы и кириллица допустимы.
-
-    mmain.exe получает аргументы списком и сам разбирает командную строку;
-    кавычки, переводы строк и управляющие символы запрещены, а обычные
-    пробелы и кириллица в именах проектов допустимы (как в STT).
-    """
-    if not value:
-        raise CliValidationError(f"{name}: ожидается непустая строка")
-    for ch in value:
-        if ord(ch) < 32 or ord(ch) == 127:
-            raise CliValidationError(
-                f"{name}: управляющие символы недопустимы: {value!r}")
-        if ch in _QUOTES:
-            raise CliValidationError(
-                f"{name}: кавычки недопустимы: {value!r}")
-    return value
-
-
-def validate_name(value: str, name: str = "name") -> str:
-    """Проверить безопасное ASCII-имя параметра или проекта."""
-    text = _check_common(value, name)
-    if not _SAFE_NAME_RE.fullmatch(text):
-        raise CliValidationError(
-            f"{name}: недопустимое имя {value!r}; разрешены латиница, "
-            f"цифры и символы _ . -")
-    return text
-
-
-def validate_opid(opid: object) -> str:
-    """Проверить идентификатор операции: безопасные ASCII-символы."""
-    if not isinstance(opid, str) or not _OPID_RE.fullmatch(opid):
-        raise CliValidationError(
-            f"opid: ожидаются латиница, цифры, '_' или '-' (до 64 символов), "
-            f"получено {opid!r}")
-    return opid
-
-
-def validate_positive_number(value: Any, name: str = "value") -> float:
-    """Проверить конечное положительное число (для timeout и end_time)."""
-    if isinstance(value, bool):
-        raise CliValidationError(f"{name}: ожидается число, не bool")
-    try:
-        number = float(value)
-    except (TypeError, ValueError) as exc:
-        raise CliValidationError(
-            f"{name}: ожидается число, получено {value!r}") from exc
-    if not math.isfinite(number) or number <= 0:
-        raise CliValidationError(
-            f"{name}: ожидается конечное положительное число, "
-            f"получено {value!r}")
-    return number
-
-
-def format_number(value: float) -> str:
-    """Компактная запись числа для /setparameter без лишних нулей."""
-    if float(value).is_integer():
-        return str(int(value))
-    return repr(float(value))
-
-
-# ─── Поиск mmain.exe ──────────────────────────────────────────────
-
-def _default_mmain_candidates(platform: Optional[str] = None) -> List[str]:
-    current = platform or sys.platform
-    if current == "win32":
-        return [r"C:\SimInTech64\bin\mmain.exe"]
-    return ["/mnt/c/SimInTech64/bin/mmain.exe"]
-
-
-def _resolve_mmain_candidate(
-        value: str,
-        exists: Callable[[str], bool]) -> Optional[str]:
-    if not value:
-        return None
-    if exists(value):
-        return value
-    if os.path.isdir(value):
-        for suffix in ("mmain.exe", os.path.join("bin", "mmain.exe")):
-            candidate = os.path.join(value, suffix)
-            if exists(candidate):
-                return candidate
-    return None
-
-
-def find_mmain(
-        explicit: Optional[str] = None,
-        *,
-        env: Optional[Mapping[str, str]] = None,
-        platform: Optional[str] = None,
-        exists: Optional[Callable[[str], bool]] = None,
-        candidate_paths: Optional[Sequence[str]] = None,
-) -> str:
-    """Найти mmain.exe: явный путь, переменные среды, стандартные места.
-
-    Порядок поиска: `explicit`; `SIMINTECH_MMAIN` (файл или каталог);
-    `SIMINTECH_PATH` и `SIMINTECH` (корень поставки, `mmain.exe` или
-    `bin/mmain.exe`); затем стандартные пути Windows и WSL
-    (`/mnt/c/SimInTech64/bin/mmain.exe`).
-    """
-    is_file = exists or os.path.isfile
-    environment: Mapping[str, str] = env if env is not None else os.environ
-
-    if explicit:
-        found = _resolve_mmain_candidate(explicit, is_file)
-        if found is None:
-            raise MmainNotFoundError(
-                f"mmain.exe не найден по явному пути: {explicit}")
-        return os.path.abspath(found)
-
-    for variable in ("SIMINTECH_MMAIN", "SIMINTECH_PATH", "SIMINTECH"):
-        raw = (environment.get(variable) or "").strip()
-        found = _resolve_mmain_candidate(raw, is_file)
-        if found is not None:
-            return os.path.abspath(found)
-
-    candidates = list(candidate_paths) if candidate_paths is not None \
-        else _default_mmain_candidates(platform)
-    for candidate in candidates:
-        if is_file(candidate):
-            return os.path.abspath(candidate)
-
-    checked = ", ".join(candidates) if candidates else "нет кандидатов"
-    raise MmainNotFoundError(
-        f"mmain.exe не найден. Укажите путь явно или задайте "
-        f"SIMINTECH_MMAIN/SIMINTECH_PATH/SIMINTECH. Проверено: {checked}")
+def _has_fake_process(
+        run_callable: Optional[Callable[..., Any]]) -> bool:
+    return (
+        run_callable is not None
+        or DEFAULT_RUNNER is not None
+        or _CONFIG_OVERRIDES.get("run_callable") is not None
+        or _CONFIG_OVERRIDES.get("process_factory") is not None
+    )
 
 
 def _resolve_mmain_for_run(
         mmain_path: Optional[str],
         env: Optional[Mapping[str, str]],
-        run_callable: Optional["RunCallable"],
+        run_callable: Optional[Callable[..., Any]],
 ) -> str:
+    fake = _has_fake_process(run_callable)
     if mmain_path is not None:
-        if run_callable is not None:
+        if fake:
             return mmain_path
         return find_mmain(mmain_path, env=env)
-    if run_callable is not None:
+    if fake:
         try:
             return find_mmain(env=env)
         except MmainNotFoundError:
@@ -466,201 +154,64 @@ def _resolve_mmain_for_run(
     return find_mmain(env=env)
 
 
-# ─── Процессы и таймаут ───────────────────────────────────────────
-
-@dataclass(frozen=True)
-class ProcessOutput:
-    """Сырой результат дочернего процесса."""
-
-    returncode: int
-    stdout: bytes = b""
-    stderr: bytes = b""
-
-
-#: Тип подменяемого запуска: `(cmd, timeout=...)` -> CompletedProcess/ProcessOutput.
-RunCallable = Callable[..., Any]
-
-#: Точка запуска по умолчанию; тесты подменяют ее или передают run_callable.
-DEFAULT_RUNNER: Optional[RunCallable] = None
-
-_ERROR_MODE_SET = False
-
-
-def set_error_mode() -> None:
-    """Подавить окна WER и критические ошибки Windows для дочерних процессов."""
-    global _ERROR_MODE_SET
-    if sys.platform != "win32" or _ERROR_MODE_SET:
-        return
-    try:
-        import ctypes
-
-        windll: Any = getattr(ctypes, "windll", None)
-        if windll is None:
-            return
-        # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
-        windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
-        _ERROR_MODE_SET = True
-    except Exception:                                          # noqa: BLE001
-        pass
-
-
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Завершить только дерево своего процесса, не трогая чужие."""
-    pid = proc.pid
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                timeout=10,
-            )
-        except Exception:                                      # noqa: BLE001
-            pass
-        try:
-            proc.kill()
-        except Exception:                                      # noqa: BLE001
-            pass
-    else:
-        try:
-            # start_new_session=True делает pgid равным pid потомка.
-            os.killpg(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except Exception:                                  # noqa: BLE001
-                pass
-    try:
-        proc.communicate(timeout=5)
-    except Exception:                                          # noqa: BLE001
-        try:
-            proc.wait(timeout=5)
-        except Exception:                                      # noqa: BLE001
-            pass
-
-
-def _run_process(
-        cmd: Sequence[str],
-        *,
-        timeout: float,
-        env: Optional[Mapping[str, str]] = None,
-        cwd: Optional[str] = None,
-) -> ProcessOutput:
-    """Запустить процесс с таймаутом и убийством дерева при превышении."""
-    set_error_mode()
-    popen_kwargs: Dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "stdin": subprocess.DEVNULL,
-        "cwd": cwd,
-        "env": dict(env) if env is not None else None,
-    }
-    if sys.platform == "win32":
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        if creationflags:
-            popen_kwargs["creationflags"] = creationflags
-    else:
-        popen_kwargs["start_new_session"] = True
-    try:
-        proc = cast(
-            subprocess.Popen[bytes],
-            subprocess.Popen(list(cmd), **popen_kwargs))
-    except OSError as exc:
-        raise CliError(
-            f"не удалось запустить {cmd[0]!r}: {type(exc).__name__}: {exc}"
-        ) from exc
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_process_tree(proc)
-        partial_out = _as_bytes(exc.output)
-        partial_err = _as_bytes(exc.stderr)
-        raise CliTimeoutError(
-            f"тайм-аут {timeout:g} с: mmain.exe не завершился, "
-            f"дерево процессов завершено",
-            stdout=decode_output(partial_out),
-            stderr=decode_output(partial_err),
-            command=tuple(str(item) for item in cmd),
-        ) from exc
-    return ProcessOutput(
-        returncode=int(proc.returncode),
-        stdout=_as_bytes(stdout),
-        stderr=_as_bytes(stderr),
+def _profile_busy_refusal(operation: str, exc: BaseException) -> Any:
+    """Перевести `ProfileBusyError` библиотеки в отказ политики MCP."""
+    from .execution import (
+        PolicyRefusal,
+        PolicyRefusalInfo,
+        current_policy,
     )
 
-
-def _call_runner(
-        runner: RunCallable,
-        cmd: Sequence[str],
-        timeout: float,
-        env: Optional[Mapping[str, str]],
-        cwd: Optional[str] = None,
-) -> Any:
-    """Вызвать подменяемый запуск, передавая только поддержанные kwargs."""
-    kwargs: Dict[str, Any] = {"timeout": timeout}
-    try:
-        parameters = inspect.signature(runner).parameters
-        accepts_var_kw = any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in parameters.values())
-        if accepts_var_kw or "env" in parameters:
-            kwargs["env"] = env
-        if cwd is not None and (accepts_var_kw or "cwd" in parameters):
-            kwargs["cwd"] = cwd
-    except (TypeError, ValueError):
-        pass
-    try:
-        return runner(cmd, **kwargs)
-    except subprocess.TimeoutExpired as exc:
-        raise CliTimeoutError(
-            f"тайм-аут {timeout:g} с: {type(exc).__name__}: "
-            f"mmain.exe не завершился",
-            stdout=decode_output(exc.output),
-            stderr=decode_output(exc.stderr),
-            command=tuple(str(item) for item in cmd),
-        ) from exc
+    policy = current_policy()
+    return PolicyRefusal(PolicyRefusalInfo(
+        code="profile_busy",
+        mode=policy.mode.value,
+        operation=operation,
+        requested="process",
+        reason=str(exc),
+        hint=("Дождитесь завершения клиента, удерживающего профиль "
+              "SimInTech; чужой процесс и его замок не трогаются."),
+    ))
 
 
-def _coerce_output(raw: Any, cmd: Sequence[str]) -> ProcessOutput:
-    if isinstance(raw, ProcessOutput):
-        return raw
-    returncode = getattr(raw, "returncode", None)
-    if returncode is None:
-        raise CliError(
-            f"run_callable вернул объект без returncode: {type(raw).__name__}")
-    return ProcessOutput(
-        returncode=int(returncode),
-        stdout=_as_bytes(getattr(raw, "stdout", b"")),
-        stderr=_as_bytes(getattr(raw, "stderr", b"")),
-    )
+# ─── Каталоги артефактов и совместимые данные результата ──────────
+
+def default_artifacts_dir(opid: str) -> str:
+    """Каталог артефактов транзакции для данного opid."""
+    validate_opid(opid)
+    return os.path.join(_headless_default_artifacts_dir(), opid)
 
 
-def _execute(
-        cmd: Sequence[str],
-        timeout: float,
-        *,
-        run_callable: Optional[RunCallable],
-        env: Optional[Mapping[str, str]],
-        cwd: Optional[str] = None,
-) -> ProcessOutput:
-    runner = run_callable if run_callable is not None else DEFAULT_RUNNER
-    if runner is None:
-        raw: Any = _run_process(cmd, timeout=timeout, env=env, cwd=cwd)
-    else:
-        raw = _call_runner(runner, cmd, timeout, env, cwd=cwd)
-    return _coerce_output(raw, cmd)
+def _artifacts_root(artifacts_dir: Optional[str],
+                    artifacts_root: Optional[str] = None) -> str:
+    if artifacts_root:
+        return os.path.abspath(artifacts_root)
+    if artifacts_dir:
+        return os.path.abspath(artifacts_dir)
+    return _headless_default_artifacts_dir()
 
 
-# ─── Копия проекта и артефакты ────────────────────────────────────
+def _log_dir_for(opid: str, artifacts_dir: Optional[str]) -> str:
+    if artifacts_dir:
+        return os.path.abspath(artifacts_dir)
+    return default_artifacts_dir(opid)
+
 
 @dataclass(frozen=True)
 class StagedCopy:
-    """Копия проектного пакета `<stem>.sitmcp-<opid>` рядом с исходником."""
+    """Совместимое описание рабочей копии перед запуском.
+
+    Копия изолирована в уникальном каталоге задания библиотеки; поля
+    сохраняют прежние имена для вызывающих.
+    """
 
     source_path: str
     copy_path: str
     opid: str
     sidecars: Tuple[str, ...]
     artifacts_dir: str
+    tree: Optional[StagedTree] = field(
+        default=None, repr=False, compare=False)
 
     @property
     def source(self) -> str:
@@ -671,42 +222,15 @@ class StagedCopy:
         return self.copy_path
 
 
-def generate_opid() -> str:
-    """Уникальный идентификатор операции (8 шестнадцатеричных символов)."""
-    return secrets.token_hex(4)
-
-
-def _txn_root() -> str:
-    raw = (os.environ.get("SIMINTECH_MCP_TXN_DIR") or "").strip()
-    if raw:
-        return raw
-    local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if local_appdata:
-        return os.path.join(local_appdata, "simintech-mcp", "txn")
-    return os.path.join(tempfile.gettempdir(), "simintech-mcp", "txn")
-
-
-def default_artifacts_dir(opid: str) -> str:
-    """Каталог артефактов транзакции для данного opid."""
-    validate_opid(opid)
-    return os.path.join(_txn_root(), opid)
-
-
-def _prepare_artifacts(
-        opid: Optional[str],
-        artifacts_dir: Optional[str],
-) -> Tuple[str, str]:
-    if opid is None:
-        opid = generate_opid()
-    validate_opid(opid)
-    directory = artifacts_dir or default_artifacts_dir(opid)
-    try:
-        os.makedirs(directory, exist_ok=True)
-    except OSError as exc:
-        raise CliError(
-            f"не удалось создать каталог артефактов {directory!r}: {exc}"
-        ) from exc
-    return opid, directory
+def _staged_sidecars(staged: StagedTree) -> Tuple[str, ...]:
+    result: List[str] = []
+    for item in staged.fingerprints:
+        if item.role != "sidecar":
+            continue
+        parts = [part for part in item.relative_path.split("/") if part]
+        if parts:
+            result.append(os.path.join(staged.tree_root, *parts))
+    return tuple(result)
 
 
 def stage_project_copy(
@@ -714,234 +238,50 @@ def stage_project_copy(
         *,
         opid: Optional[str] = None,
         artifacts_dir: Optional[str] = None,
+        policy: Optional[WorkspacePolicy] = None,
 ) -> StagedCopy:
-    """Сделать копию проекта `<stem>.sitmcp-<opid>.prt` и `.mgr`/`.db`.
-
-    Копия лежит рядом с исходником, чтобы относительные ссылки проекта
-    работали. Исходные файлы не меняются.
-    """
+    """Сделать изолированную рабочую копию проекта через библиотеку."""
     validate_path_arg(project_path, "project_path")
     source = os.path.abspath(project_path)
     if not os.path.isfile(source):
         raise CliValidationError(
             f"project_path: файл проекта не найден: {project_path}")
-
-    directory = os.path.dirname(source)
-    stem, suffix = os.path.splitext(os.path.basename(source))
-    if not suffix:
-        suffix = ".prt"
-
-    if opid is None:
-        for _ in range(32):
-            candidate = generate_opid()
-            candidate_path = os.path.join(
-                directory, f"{stem}.sitmcp-{candidate}{suffix}")
-            if not os.path.exists(candidate_path):
-                opid = candidate
-                break
-        else:
-            raise CliError("не удалось подобрать уникальный opid для копии")
-    validate_opid(opid)
-    copy_path = os.path.join(directory, f"{stem}.sitmcp-{opid}{suffix}")
-    if os.path.exists(copy_path):
-        raise CliError(
-            f"копия проекта уже существует: {copy_path}; выберите другой opid")
-
-    _opid, artifacts = _prepare_artifacts(opid, artifacts_dir)
-    created: List[str] = []
-    sidecars: List[str] = []
-    try:
-        shutil.copy2(source, copy_path)
-        created.append(copy_path)
-        base = f"{stem}.sitmcp-{opid}"
-        for extension in (".mgr", ".db"):
-            source_side = os.path.join(directory, f"{stem}{extension}")
-            dest_side = os.path.join(directory, f"{base}{extension}")
-            if os.path.isfile(source_side):
-                shutil.copy2(source_side, dest_side)
-                created.append(dest_side)
-                sidecars.append(dest_side)
-    except OSError as exc:
-        for path in created:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        raise CliError(
-            f"не удалось подготовить копию проекта: {type(exc).__name__}: "
-            f"{exc}") from exc
-
+    chosen_policy = (
+        policy if policy is not None else default_workspace_policy())
+    staged = _headless.stage_project_copy(
+        source, opid=opid or "", policy=chosen_policy)
     return StagedCopy(
-        source_path=source,
-        copy_path=copy_path,
-        opid=opid,
-        sidecars=tuple(sidecars),
-        artifacts_dir=artifacts,
+        source_path=staged.source_path,
+        copy_path=staged.project_path,
+        opid=staged.workspace_id,
+        sidecars=_staged_sidecars(staged),
+        artifacts_dir=_log_dir_for(staged.workspace_id, artifacts_dir),
+        tree=staged,
     )
 
 
-def cleanup_staged(staged: StagedCopy, *,
+def cleanup_staged(staged: Any, *,
                    keep_copy: bool = False) -> Tuple[str, ...]:
-    """Удалить только свои файлы копии `<stem>.sitmcp-<opid>.*`.
-
-    Шаблон имени и то, что файл лежит рядом с исходником, проверяются до
-    удаления. Чужие файлы, исходник и артефакты не трогаются.
-    """
+    """Удалить только собственный каталог рабочей копии."""
     if keep_copy:
         return ()
-    source_dir = os.path.dirname(os.path.abspath(staged.source_path))
-    candidates = [staged.copy_path, *staged.sidecars]
-    removed: List[str] = []
-    marker = f".sitmcp-{staged.opid}."
-    for path in candidates:
-        absolute = os.path.abspath(path)
-        name = os.path.basename(absolute)
-        if os.path.dirname(absolute) != source_dir:
-            continue
-        if marker not in name:
-            continue
-        if os.path.islink(absolute) or not os.path.isfile(absolute):
-            continue
-        try:
-            os.remove(absolute)
-            removed.append(absolute)
-        except OSError:
-            pass
-    return tuple(removed)
+    if isinstance(staged, StagedCopy):
+        removed = tuple(
+            path for path in (staged.copy_path, *staged.sidecars)
+            if os.path.exists(path))
+        if staged.tree is not None:
+            _headless.cleanup_staged(staged.tree)
+        return removed
+    if isinstance(staged, StagedTree):
+        _headless.cleanup_staged(staged)
+    return ()
 
 
-def _file_state(
-        path: str, *, want_hash: bool = True
-) -> Optional[Tuple[int, int, Optional[str]]]:
-    """Состояние файла для проверки, что артефакт действительно создан."""
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return None
-    digest: Optional[str] = None
-    try:
-        with open(path, "rb") as handle:
-            stat = os.fstat(handle.fileno())
-            if want_hash:
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    except OSError:
-        pass
-    return (stat.st_mtime_ns, stat.st_size, digest)
-
-
-def _artifact_created(path: str,
-                      before: Optional[Tuple[int, int, Optional[str]]]
-                      ) -> bool:
-    """Появился ли артефакт и изменился ли он относительно состояния до."""
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return False
-    if not os.path.isfile(path) or stat.st_size <= 0:
-        return False
-    if before is None:
-        return True
-    if stat.st_mtime_ns != before[0] or stat.st_size != before[1]:
-        return True
-    after = _file_state(path, want_hash=True)
-    return (after is not None and before[2] is not None
-            and after[2] != before[2])
-
-
-def _combine_logs(stdout: str, stderr: str) -> str:
-    if stderr:
-        return (stdout + "\n" if stdout else "") + stderr
-    return stdout
-
-
-def _write_logs(artifacts_dir: str, stdout: str, stderr: str) -> None:
-    combined = _combine_logs(stdout, stderr)
-    for name, content in (
-            ("stdout.log", stdout),
-            ("stderr.log", stderr),
-            ("mmain.log", combined)):
-        path = os.path.join(artifacts_dir, name)
-        try:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(content)
-        except OSError:
-            pass
-
-
-def _write_manifest(artifacts_dir: str, payload: Dict[str, Any]) -> Optional[str]:
-    path = os.path.join(artifacts_dir, "manifest.json")
-    tmp_path = path + ".tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-    except OSError:
-        return None
-    return path
-
-
-def _list_artifacts(artifacts_dir: str) -> Tuple[str, ...]:
-    try:
-        names = sorted(os.listdir(artifacts_dir))
-    except OSError:
-        return ()
-    result: List[str] = []
-    for name in names:
-        path = os.path.join(artifacts_dir, name)
-        if os.path.isfile(path):
-            result.append(path)
-    return tuple(result)
-
-
-def _write_macro_file(path: str, macro_text: str) -> str:
-    """Записать макрос в cp1251 (родная кодировка SimInTech), иначе UTF-8."""
-    try:
-        raw = macro_text.encode("cp1251")
-    except UnicodeEncodeError:
-        raw = macro_text.encode("utf-8")
-    try:
-        with open(path, "wb") as handle:
-            handle.write(raw)
-    except OSError as exc:
-        raise CliError(
-            f"не удалось записать файл макроса {path!r}: {exc}") from exc
-    return path
-
-
-# ─── Сборка команд ────────────────────────────────────────────────
-
-def build_macro_command(mmain_path: str, macro_path: str) -> List[str]:
-    validate_path_arg(macro_path, "macro_path")
-    return [mmain_path, "/silentmode", "/macros", macro_path]
-
-
-def build_save_as_command(mmain_path: str, project_path: str,
-                          output_path: str) -> List[str]:
-    validate_path_arg(project_path, "project_path")
-    validate_path_arg(output_path, "output_path")
-    return [mmain_path, "/silentmode", project_path, "/saveas", output_path,
-            "/close", "/exit"]
-
-
-def build_run_project_command(
-        mmain_path: str,
-        project_path: str,
-        end_time: Optional[float] = None,
-) -> List[str]:
-    validate_path_arg(project_path, "project_path")
-    command = [mmain_path, "/silentmode", project_path]
-    if end_time is not None:
-        number = validate_positive_number(end_time, "end_time")
-        command.extend(["/setparameter", "endtime", format_number(number)])
-    command.extend(["/start", "/run", "/exitonstop"])
-    return command
-
-
-# ─── Результат запуска ────────────────────────────────────────────
+# ─── Совместимый результат запуска ────────────────────────────────
 
 @dataclass(frozen=True)
 class CliRunResult:
-    """Итог одного headless-запуска: код, логи, артефакты и предупреждения."""
+    """Итог одного headless-запуска в совместимом с MCP виде."""
 
     operation: str
     ok: bool
@@ -964,6 +304,14 @@ class CliRunResult:
     timed_out: bool = False
     duration_s: float = 0.0
     staged: Optional[StagedCopy] = None
+    process_status: str = ""
+    effect_status: str = ""
+    publication_status: str = ""
+    cleanup_status: str = ""
+    verified: bool = False
+    revision_before: str = ""
+    revision_after: str = ""
+    pid: Optional[int] = None
 
     @property
     def code(self) -> Optional[int]:
@@ -978,38 +326,11 @@ class CliRunResult:
         return self.log
 
 
-def _manifest_payload(
-        result_kwargs: Dict[str, Any],
-        command: Sequence[str],
-        opid: str,
-        duration_s: float,
-        output: Optional[ProcessOutput],
-        exit_info: Optional[ExitCodeInfo],
-) -> Dict[str, Any]:
-    return {
-        "schema": "simintech-cli-run/1",
-        "operation": result_kwargs.get("operation"),
-        "opid": opid,
-        "command": list(command),
-        "returncode": None if output is None else output.returncode,
-        "exit_name": None if exit_info is None else exit_info.name,
-        "exit_description": None if exit_info is None else exit_info.description,
-        "duration_s": duration_s,
-        "ok": result_kwargs.get("ok"),
-        "error": result_kwargs.get("error", ""),
-        "warnings": list(result_kwargs.get("warnings", ())),
-        "copy_path": result_kwargs.get("copy_path"),
-        "output_path": result_kwargs.get("output_path"),
-        "marker_path": result_kwargs.get("marker_path"),
-    }
-
-
 def ensure_closeapp(macro_text: str) -> str:
     """Добавить `closeapp;` перед последним `end;`, если его ещё нет.
 
-    Без `closeapp` процесс mmain.exe после макроса остаётся жив
-    (живой замер: automation/macros.md), и headless-вызов упирается в
-    таймаут. Чужой закрывающий вызов не дублируется.
+    Совместимый помощник для явной подготовки текста. Произвольный
+    экспертный макрос автоматически не переписывается.
     """
     if "closeapp" in macro_text.lower():
         return macro_text
@@ -1017,6 +338,503 @@ def ensure_closeapp(macro_text: str) -> str:
     if not stripped.endswith("end;"):
         return macro_text
     return stripped[:-4] + "closeapp;\nend;"
+
+
+# ─── Подмена процесса (только unit-тесты) и обёртка библиотеки ────
+
+def _capture_before(
+        spawn_request: SpawnRequest,
+        sink: Dict[str, Any],
+        log_dir: str,
+        staged_basename: str,
+) -> None:
+    argv = tuple(str(item) for item in spawn_request.argv)
+    sink["command"] = argv
+    sink["cwd"] = spawn_request.cwd
+    if log_dir:
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError:
+            pass
+    if "/macros" in argv:
+        index = argv.index("/macros") + 1
+        if index < len(argv):
+            source_macro = argv[index]
+            sink["macro_source_path"] = source_macro
+            if log_dir:
+                try:
+                    with open(source_macro, "rb") as handle:
+                        data = handle.read()
+                    dest = os.path.join(log_dir, "macro.txt")
+                    with open(dest, "wb") as handle:
+                        handle.write(data)
+                    sink["macro_path"] = dest
+                except OSError:
+                    pass
+    if staged_basename and spawn_request.cwd:
+        stem, _ext = os.path.splitext(staged_basename)
+        sidecars: List[str] = []
+        for suffix in (".mgr", ".db"):
+            candidate = os.path.join(spawn_request.cwd, stem + suffix)
+            if os.path.isfile(candidate):
+                sidecars.append(candidate)
+        sink["sidecars"] = tuple(sidecars)
+        if "/macros" in argv:
+            sink["copy_path"] = os.path.join(
+                spawn_request.cwd, staged_basename)
+        elif len(argv) > 2:
+            sink["copy_path"] = argv[2]
+
+
+def _capture_after(outcome: ProcessOutcome, sink: Dict[str, Any]) -> None:
+    sink["stdout"] = outcome.stdout or ""
+    sink["stderr"] = outcome.stderr or ""
+    if outcome.identity is not None:
+        sink["pid"] = outcome.identity.pid
+
+
+def _legacy_runner_callable(
+        runner: Callable[..., Any],
+        sink: Dict[str, Any],
+        log_dir: str,
+        staged_basename: str,
+) -> Callable[[SpawnRequest], ProcessOutcome]:
+    def call(spawn_request: SpawnRequest) -> ProcessOutcome:
+        _capture_before(spawn_request, sink, log_dir, staged_basename)
+        cmd = list(spawn_request.argv)
+        kwargs: Dict[str, Any] = {"timeout": spawn_request.timeout_s}
+        try:
+            parameters = inspect.signature(runner).parameters
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in parameters.values())
+            if accepts_var_kw or "env" in parameters:
+                kwargs["env"] = spawn_request.env
+            if spawn_request.cwd is not None and (
+                    accepts_var_kw or "cwd" in parameters):
+                kwargs["cwd"] = spawn_request.cwd
+        except (TypeError, ValueError):
+            pass
+        try:
+            raw = runner(cmd, **kwargs)
+        except Exception as exc:                               # noqa: BLE001
+            if isinstance(exc, TimeoutError) or (
+                    type(exc).__name__ == "TimeoutExpired"):
+                partial_out = decode_output(getattr(exc, "output", b""))
+                partial_err = decode_output(getattr(exc, "stderr", b""))
+                outcome = ProcessOutcome(
+                    returncode=None,
+                    stdout=partial_out,
+                    stderr=partial_err,
+                    timed_out=True,
+                    cleanup_status=CleanupStatus.CONFIRMED,
+                    warnings=(
+                        f"тайм-аут {spawn_request.timeout_s:g} с: "
+                        f"процесс не завершился",),
+                )
+                _capture_after(outcome, sink)
+                return outcome
+            raise
+        if isinstance(raw, ProcessOutcome):
+            outcome = raw
+        else:
+            returncode = getattr(raw, "returncode", None)
+            if returncode is None:
+                raise CliError(
+                    "run_callable вернул объект без returncode: "
+                    f"{type(raw).__name__}")
+            outcome = ProcessOutcome(
+                returncode=int(returncode),
+                stdout=decode_output(getattr(raw, "stdout", b"")),
+                stderr=decode_output(getattr(raw, "stderr", b"")),
+                cleanup_status=CleanupStatus.CONFIRMED,
+            )
+        _capture_after(outcome, sink)
+        return outcome
+
+    return call
+
+
+def _capturing_callable(
+        inner: Callable[[SpawnRequest], Any],
+        sink: Dict[str, Any],
+        log_dir: str,
+        staged_basename: str,
+        *,
+        require_outcome: bool = True,
+) -> Callable[[SpawnRequest], ProcessOutcome]:
+    def call(spawn_request: SpawnRequest) -> ProcessOutcome:
+        _capture_before(spawn_request, sink, log_dir, staged_basename)
+        raw = inner(spawn_request)
+        if isinstance(raw, ProcessOutcome):
+            outcome = raw
+        elif not require_outcome:
+            outcome = ProcessOutcome(
+                returncode=getattr(raw, "returncode", None),
+                stdout=decode_output(getattr(raw, "stdout", b"")),
+                stderr=decode_output(getattr(raw, "stderr", b"")),
+                cleanup_status=CleanupStatus.CONFIRMED,
+            )
+        else:
+            raise CliValidationError(
+                "run_callable должен вернуть ProcessOutcome")
+        _capture_after(outcome, sink)
+        return outcome
+
+    return call
+
+
+def _process_runner_callable(
+        sink: Dict[str, Any],
+        log_dir: str,
+        staged_basename: str,
+        config: HeadlessConfig,
+) -> Callable[[SpawnRequest], ProcessOutcome]:
+    runner = ProcessRunner(
+        platform=config.platform,
+        kernel32=config.kernel32,
+        process_factory=config.process_factory,
+        clock=config.clock,
+        sleep=config.sleep,
+        identity_provider=config.identity_provider,
+        group_kill=config.group_kill,
+        group_alive=config.group_alive,
+    )
+
+    def call(spawn_request: SpawnRequest) -> ProcessOutcome:
+        _capture_before(spawn_request, sink, log_dir, staged_basename)
+        outcome = runner.run(spawn_request)
+        _capture_after(outcome, sink)
+        return outcome
+
+    return call
+
+
+def _build_config(
+        *,
+        mmain: str,
+        timeout_s: float,
+        artifacts_root: str,
+        env: Optional[Mapping[str, str]],
+        keep_staged: bool,
+        allowed_roots: Sequence[str],
+        legacy_runner: Optional[Callable[..., Any]],
+        sink: Dict[str, Any],
+        log_dir: str,
+        staged_basename: str,
+) -> HeadlessConfig:
+    overrides = dict(_CONFIG_OVERRIDES)
+    limits = overrides.pop("limits", None)
+    if limits is None:
+        limits = ExecutionLimits(timeout_s=timeout_s)
+    policy = overrides.pop("workspace_policy", None)
+    if policy is None:
+        policy = default_workspace_policy(allowed_roots=allowed_roots)
+    elif allowed_roots and not policy.allowed_roots:
+        policy = replace(
+            policy, allowed_roots=tuple(str(item) for item in allowed_roots))
+    fields: Dict[str, Any] = {
+        "mmain_path": mmain,
+        "artifacts_dir": artifacts_root,
+        "limits": limits,
+        "workspace_policy": policy,
+        "env": env,
+        "owner_kind": "cli",
+        "keep_staged": bool(keep_staged),
+        "overwrite": True,
+        "wait_timeout_ms": 0,
+    }
+    known = set(HeadlessConfig.__dataclass_fields__)
+    unknown = sorted(key for key in overrides if key not in known)
+    if unknown:
+        raise CliValidationError(
+            f"неизвестные настройки headless: {', '.join(unknown)}")
+    fields.update(overrides)
+    config = HeadlessConfig(**fields)
+    if config.run_callable is not None:
+        wrapped = _capturing_callable(
+            config.run_callable, sink, log_dir, staged_basename)
+    elif legacy_runner is not None:
+        wrapped = _legacy_runner_callable(
+            legacy_runner, sink, log_dir, staged_basename)
+    elif DEFAULT_RUNNER is not None and "run_callable" not in overrides:
+        wrapped = _legacy_runner_callable(
+            DEFAULT_RUNNER, sink, log_dir, staged_basename)
+    else:
+        wrapped = _process_runner_callable(
+            sink, log_dir, staged_basename, config)
+    return replace(config, run_callable=wrapped)
+
+
+def _run_headless(
+        operation: str,
+        request: Any,
+        *,
+        mmain: str,
+        timeout_s: float,
+        artifacts_root: str,
+        env: Optional[Mapping[str, str]],
+        keep_staged: bool,
+        allowed_roots: Sequence[str],
+        legacy_runner: Optional[Callable[..., Any]],
+        log_dir: str,
+        staged_basename: str,
+        sink: Dict[str, Any],
+) -> OperationResult:
+    config = _build_config(
+        mmain=mmain,
+        timeout_s=timeout_s,
+        artifacts_root=artifacts_root,
+        env=env,
+        keep_staged=keep_staged,
+        allowed_roots=allowed_roots,
+        legacy_runner=legacy_runner,
+        sink=sink,
+        log_dir=log_dir,
+        staged_basename=staged_basename,
+    )
+    try:
+        executor = HeadlessExecutor(config)
+        result = executor.run(request)
+    except ProfileBusyError as exc:
+        raise _profile_busy_refusal(operation, exc) from exc
+    except ReconciliationRequiredError as exc:
+        raise CliError(
+            f"сверка журнала требуется перед новой записью: {exc}") from exc
+    except CliError:
+        raise
+    except (JournalError, OwnershipUnknownError, CleanupError,
+            ProcessLaunchError, HeadlessError) as exc:
+        raise CliError(str(exc)) from exc
+    if result.process_status is ProcessStatus.TIMED_OUT:
+        stdout = str(sink.get("stdout") or "")
+        stderr = str(sink.get("stderr") or "")
+        _write_logs(log_dir, stdout, stderr)
+        raise CliTimeoutError(
+            f"тайм-аут {timeout_s:g} с: mmain.exe не завершился, "
+            f"процесс остановлен",
+            stdout=stdout,
+            stderr=stderr,
+            command=tuple(sink.get("command") or ()),
+        )
+    if (result.process_status is ProcessStatus.NOT_STARTED
+            and result.effect_status is EffectStatus.FAILED
+            and result.error.startswith("не удалось запустить")):
+        raise CliError(result.error)
+    return result
+
+
+def _combine_log(stdout: str, stderr: str) -> str:
+    if stderr:
+        return (stdout + "\n" if stdout else "") + stderr
+    return stdout
+
+
+def _write_logs(log_dir: str, stdout: str, stderr: str) -> Tuple[str, ...]:
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError:
+        return ()
+    combined = _combine_log(stdout, stderr)
+    paths: List[str] = []
+    for name, content in (
+            ("stdout.log", stdout),
+            ("stderr.log", stderr),
+            ("mmain.log", combined)):
+        path = os.path.join(log_dir, name)
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            paths.append(path)
+        except OSError:
+            pass
+    return tuple(paths)
+
+
+def _write_manifest(log_dir: str, payload: Dict[str, Any]) -> Optional[str]:
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError:
+        return None
+    path = os.path.join(log_dir, "manifest.json")
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except OSError:
+        return None
+    return path
+
+
+def _existing_paths(paths: Sequence[str]) -> Tuple[str, ...]:
+    seen: List[str] = []
+    for path in paths:
+        if path and os.path.isfile(path) and path not in seen:
+            seen.append(path)
+    return tuple(seen)
+
+
+def _finalize_result(
+        operation: str,
+        op_result: OperationResult,
+        *,
+        sink: Dict[str, Any],
+        log_dir: str,
+        output_path: Optional[str] = None,
+        marker_path: Optional[str] = None,
+        extra_warnings: Sequence[str] = (),
+        normalize_error: Optional[Callable[[str, OperationResult], str]] = None,
+) -> CliRunResult:
+    stdout = str(sink.get("stdout") or "")
+    stderr = str(sink.get("stderr") or "")
+    command = tuple(str(item) for item in (sink.get("command") or ()))
+    exit_info = op_result.exit_info
+    error = op_result.error or ""
+    if normalize_error is not None:
+        error = normalize_error(error, op_result)
+    if (exit_info is not None and not exit_info.ok
+            and str(exit_info) not in error):
+        error = f"{error}; {exit_info}" if error else str(exit_info)
+    warnings: List[str] = list(op_result.warnings)
+    for item in extra_warnings:
+        if item not in warnings:
+            warnings.append(item)
+    if (operation == "run_project_file"
+            and op_result.process_status is ProcessStatus.COMPLETED
+            and op_result.effect_status is not EffectStatus.VERIFIED):
+        note = ("артефакты и модельное время расчёта не проверены: "
+                "эффект unverified")
+        if not any("не проверен" in item.lower() for item in warnings):
+            warnings.append(note)
+    if (marker_path and op_result.effect_status is EffectStatus.FAILED
+            and "маркер" not in error.lower()):
+        error = (f"маркер не подтверждён: {error}" if error
+                 else "маркер не подтверждён")
+    if (operation in ("convert_project", "save_as")
+            and not op_result.verified
+            and "артефакт" not in error.lower()):
+        error = (
+            f"артефакт не опубликован или не подтверждён: {error}"
+            if error else "артефакт не опубликован или не подтверждён")
+
+    timed_out = op_result.process_status is ProcessStatus.TIMED_OUT
+    copy_path = sink.get("copy_path")
+    sidecars = tuple(sink.get("sidecars") or ())
+    macro_path = sink.get("macro_path")
+    log_paths = _write_logs(log_dir, stdout, stderr)
+    base_artifacts = [
+        str(item.path) for item in op_result.artifacts
+        if getattr(item, "path", "")
+    ]
+    prelim_artifacts = _existing_paths(
+        list(base_artifacts) + list(log_paths))
+    result = CliRunResult(
+        operation=operation,
+        ok=bool(op_result.verified),
+        returncode=op_result.returncode,
+        exit_info=exit_info,
+        stdout=stdout,
+        stderr=stderr,
+        log=_combine_log(stdout, stderr),
+        command=command,
+        opid=op_result.opid,
+        artifacts_dir=log_dir,
+        artifacts=prelim_artifacts,
+        error=error,
+        warnings=tuple(warnings),
+        copy_path=str(copy_path) if copy_path else None,
+        sidecars=sidecars,
+        macro_path=str(macro_path) if macro_path else None,
+        output_path=output_path,
+        marker_path=marker_path,
+        timed_out=timed_out,
+        duration_s=float(op_result.timings.total_s),
+        process_status=op_result.process_status.value,
+        effect_status=op_result.effect_status.value,
+        publication_status=op_result.publication_status.value,
+        cleanup_status=op_result.cleanup_status.value,
+        verified=bool(op_result.verified),
+        revision_before=op_result.revision_before,
+        revision_after=op_result.revision_after,
+        pid=op_result.pid,
+    )
+    manifest_payload = {
+        "schema": "simintech-cli-run/1",
+        "protocol": "simintech-headless/1",
+        "operation": result.operation,
+        "opid": result.opid,
+        "command": list(result.command),
+        "returncode": result.returncode,
+        "exit_name": exit_info.name if exit_info is not None else None,
+        "exit_description": (
+            exit_info.description if exit_info is not None else None),
+        "process_status": result.process_status,
+        "effect_status": result.effect_status,
+        "publication_status": result.publication_status,
+        "cleanup_status": result.cleanup_status,
+        "verified": result.verified,
+        "ok": result.ok,
+        "error": result.error,
+        "warnings": list(result.warnings),
+        "copy_path": result.copy_path,
+        "output_path": result.output_path,
+        "marker_path": result.marker_path,
+        "revision_before": result.revision_before,
+        "revision_after": result.revision_after,
+        "pid": result.pid,
+        "timings": op_result.timings.as_dict(),
+        "duration_s": result.duration_s,
+    }
+    manifest_path = _write_manifest(log_dir, manifest_payload)
+    all_artifacts = list(prelim_artifacts)
+    if manifest_path:
+        all_artifacts.append(manifest_path)
+    return replace(result, artifacts=_existing_paths(all_artifacts))
+
+
+# ─── Общие проверки путей ─────────────────────────────────────────
+
+def _validate_source_file(project_path: str, label: str) -> str:
+    validate_path_arg(project_path, label)
+    source = os.path.abspath(project_path)
+    if not os.path.isfile(source):
+        raise CliValidationError(
+            f"{label}: файл проекта не найден: {project_path}")
+    return source
+
+
+def _validate_convert_paths(project_path: str, output_path: str
+                            ) -> Tuple[str, str]:
+    source_abs = _validate_source_file(project_path, "project_path")
+    validate_path_arg(output_path, "output_path")
+    output_abs = os.path.abspath(output_path)
+    if os.path.normcase(source_abs) == os.path.normcase(output_abs):
+        raise CliValidationError(
+            "output_path: нельзя записывать результат поверх исходного "
+            "проекта")
+    if is_within(output_abs, os.path.dirname(source_abs)):
+        raise CliValidationError(
+            "output_path: запись в исходное дерево проекта запрещена; "
+            "укажите каталог результатов вне каталога исходника")
+    parent = os.path.dirname(output_abs) or "."
+    if not os.path.isdir(parent):
+        raise CliValidationError(
+            f"output_path: каталог назначения не существует: {parent}")
+    if os.path.isdir(output_abs):
+        raise CliValidationError(
+            f"output_path: путь указывает на каталог: {output_path}")
+    suffix = os.path.splitext(output_abs)[1].lower()
+    if suffix not in (".prt", ".xprt"):
+        raise CliValidationError(
+            f"output_path: цель преобразования должна быть .prt или "
+            f".xprt, получено {suffix!r}")
+    return source_abs, output_abs
+
+
+def _allowed_policy_roots(
+        allowed_roots: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    return tuple(str(item) for item in (allowed_roots or ()) if item)
 
 
 # ─── run_macro ────────────────────────────────────────────────────
@@ -1031,16 +849,19 @@ def run_macro(
         keep_copy: bool = False,
         artifacts_dir: Optional[str] = None,
         marker_path: Optional[str] = None,
-        run_callable: Optional[RunCallable] = None,
+        marker_token: Optional[str] = None,
+        output_path: Optional[str] = None,
+        expected_sha256: str = "",
+        run_callable: Optional[Callable[..., Any]] = None,
         env: Optional[Mapping[str, str]] = None,
+        allowed_roots: Optional[Sequence[str]] = None,
+        artifacts_root: Optional[str] = None,
 ) -> CliRunResult:
-    """Выполнить макрос SimInTech через `mmain.exe /silentmode /macros`.
+    """Выполнить экспертный макрос через общий headless-исполнитель.
 
-    Макрос записывается в файл (cp1251 или utf-8); проект копируется рядом с
-    исходником и после прогона удаляется, если `keep_copy=False`. Если задан
-    `marker_path`, исход определяется наличием маркера: ненулевой аварийный
-    код при созданном маркере дает успех с предупреждением, а нулевой код без
-    маркера - отказ.
+    Произвольный текст макроса передаётся библиотеке без переписывания
+    подстановками. Без объявленного доказательства (маркер с уникальным
+    токеном/opid или выход с валидатором) результат остаётся ``unverified``.
     """
     _require_process_launch("run_macro_file")
     timeout_s = validate_positive_number(timeout, "timeout")
@@ -1050,89 +871,64 @@ def run_macro(
     if len(macro_text.encode("utf-8")) > MAX_MACRO_BYTES:
         raise CliValidationError(
             f"macro_text: длина больше {MAX_MACRO_BYTES} байт")
+    validate_macro_text(macro_text)
+    if not macro_text:
+        raise CliValidationError("macro_text: пустой текст макроса")
     if marker_path is not None:
         validate_path_arg(marker_path, "marker_path")
-
+        if not marker_token:
+            raise CliValidationError(
+                "marker_path: маркер без уникального marker_token не "
+                "принимается как доказательство")
+        MacroToken(token=marker_token)
+        if not opid:
+            raise CliValidationError(
+                "marker_path: нужен явный уникальный opid, чтобы макрос мог "
+                "записать его в маркер")
+    elif marker_token:
+        raise CliValidationError(
+            "marker_token указан без marker_path")
+    if output_path is not None:
+        validate_path_arg(output_path, "output_path")
+    source_abs = _validate_source_file(project_path, "project_path")
+    opid_value = validate_opid(opid) if opid else generate_opid()
+    log_dir = _log_dir_for(opid_value, artifacts_dir)
+    artifacts_root_value = _artifacts_root(artifacts_dir, artifacts_root)
     mmain = _resolve_mmain_for_run(mmain_path, env, run_callable)
-    staged = stage_project_copy(
-        project_path, opid=opid, artifacts_dir=artifacts_dir)
-    if "{project}" in macro_text:
-        macro_text = macro_text.replace(
-            "{project}", staged.copy_path.replace("\\", "/"))
-    macro_text = ensure_closeapp(macro_text)
-    macro_path = os.path.join(staged.artifacts_dir, "macro.txt")
-    _write_macro_file(macro_path, macro_text)
-    command = build_macro_command(mmain, macro_path)
-    cwd = os.path.dirname(os.path.abspath(staged.copy_path)) or None
-
-    started = time.monotonic()
-    try:
-        output = _execute(command, timeout_s, run_callable=run_callable,
-                          env=env, cwd=cwd)
-    finally:
-        cleanup_staged(staged, keep_copy=keep_copy)
-    duration_s = time.monotonic() - started
-
-    exit_info = classify_exit_code(output.returncode)
-    stdout = decode_output(output.stdout)
-    stderr = decode_output(output.stderr)
-    _write_logs(staged.artifacts_dir, stdout, stderr)
-    combined = _combine_logs(stdout, stderr)
-    warnings: List[str] = []
-    error = ""
-    ok = exit_info.ok
-
-    if marker_path is not None:
-        marker_ok = os.path.isfile(marker_path) and \
-            os.path.getsize(marker_path) > 0
-        if marker_ok:
-            ok = True
-            if not exit_info.ok:
-                warnings.append(
-                    f"код возврата {exit_info}, но маркер создан: "
-                    f"успех определен по артефакту")
-        else:
-            ok = False
-            error = f"маркер не создан: {marker_path}"
-            if not exit_info.ok:
-                error += f"; {exit_info}"
-    elif not exit_info.ok:
-        error = f"mmain.exe завершился с ошибкой: {exit_info}"
-
-    result = CliRunResult(
-        operation="run_macro",
-        ok=ok,
-        returncode=output.returncode,
-        exit_info=exit_info,
-        stdout=stdout,
-        stderr=stderr,
-        log=combined,
-        command=tuple(command),
-        opid=staged.opid,
-        artifacts_dir=staged.artifacts_dir,
-        artifacts=(),
-        error=error,
-        warnings=tuple(warnings),
-        copy_path=staged.copy_path,
-        sidecars=staged.sidecars,
-        macro_path=macro_path,
-        marker_path=marker_path,
-        duration_s=duration_s,
-        staged=staged,
+    request = RunMacroRequest(
+        source_path=source_abs,
+        macro_text=macro_text,
+        marker_path=marker_path or "",
+        marker_token=marker_token or "",
+        output_path=output_path or "",
+        expected_sha256=expected_sha256,
+        opid=opid_value,
+        keep_staged=bool(keep_copy),
+        env=env,
     )
-    payload = _manifest_payload(
-        {
-            "operation": result.operation,
-            "ok": result.ok,
-            "error": result.error,
-            "warnings": result.warnings,
-            "copy_path": result.copy_path,
-            "marker_path": result.marker_path,
-        },
-        command, staged.opid, duration_s, output, exit_info)
-    _write_manifest(staged.artifacts_dir, payload)
-    artifacts = _list_artifacts(staged.artifacts_dir)
-    return replace(result, artifacts=artifacts)
+    sink: Dict[str, Any] = {}
+    result = _run_headless(
+        "run_macro",
+        request,
+        mmain=mmain,
+        timeout_s=timeout_s,
+        artifacts_root=artifacts_root_value,
+        env=env,
+        keep_staged=bool(keep_copy),
+        allowed_roots=_allowed_policy_roots(allowed_roots),
+        legacy_runner=run_callable,
+        log_dir=log_dir,
+        staged_basename=os.path.basename(source_abs),
+        sink=sink,
+    )
+    return _finalize_result(
+        "run_macro",
+        result,
+        sink=sink,
+        log_dir=log_dir,
+        output_path=output_path,
+        marker_path=marker_path,
+    )
 
 
 # ─── convert_project / save_as ────────────────────────────────────
@@ -1146,89 +942,61 @@ def _convert_project_impl(
         opid: Optional[str],
         mmain_path: Optional[str],
         artifacts_dir: Optional[str],
-        run_callable: Optional[RunCallable],
+        run_callable: Optional[Callable[..., Any]],
         env: Optional[Mapping[str, str]],
+        allowed_roots: Optional[Sequence[str]],
+        artifacts_root: Optional[str],
 ) -> CliRunResult:
     _require_process_launch(operation)
     timeout_s = validate_positive_number(timeout, "timeout")
-    validate_path_arg(project_path, "project_path")
-    validate_path_arg(output_path, "output_path")
-    source_abs = os.path.abspath(project_path)
-    output_abs = os.path.abspath(output_path)
-    if not os.path.isfile(source_abs):
-        raise CliValidationError(
-            f"project_path: файл проекта не найден: {project_path}")
-    if os.path.normcase(source_abs) == os.path.normcase(output_abs):
-        raise CliValidationError(
-            "output_path: нельзя записывать результат поверх исходного "
-            "проекта")
-    parent = os.path.dirname(output_abs) or "."
-    if not os.path.isdir(parent):
-        raise CliValidationError(
-            f"output_path: каталог назначения не существует: {parent}")
-    if os.path.isdir(output_abs):
-        raise CliValidationError(
-            f"output_path: путь указывает на каталог: {output_path}")
-
-    opid_value, artifact_dir = _prepare_artifacts(opid, artifacts_dir)
+    source_abs, output_abs = _validate_convert_paths(
+        project_path, output_path)
+    opid_value = validate_opid(opid) if opid else generate_opid()
+    log_dir = _log_dir_for(opid_value, artifacts_dir)
+    artifacts_root_value = _artifacts_root(artifacts_dir, artifacts_root)
     mmain = _resolve_mmain_for_run(mmain_path, env, run_callable)
-    command = build_save_as_command(
-        mmain, source_abs, output_abs)
-    before = _file_state(output_abs, want_hash=True) \
-        if os.path.exists(output_abs) else None
-
-    started = time.monotonic()
-    output = _execute(command, timeout_s, run_callable=run_callable, env=env)
-    duration_s = time.monotonic() - started
-
-    exit_info = classify_exit_code(output.returncode)
-    stdout = decode_output(output.stdout)
-    stderr = decode_output(output.stderr)
-    _write_logs(artifact_dir, stdout, stderr)
-    combined = _combine_logs(stdout, stderr)
-    warnings: List[str] = []
-    error = ""
-    artifact_ok = _artifact_created(output_abs, before)
-    if artifact_ok:
-        ok = True
-        if not exit_info.ok:
-            warnings.append(
-                f"код возврата {exit_info}, но артефакт {output_abs} "
-                f"создан: успех определен по артефакту")
+    if operation == "save_as":
+        request: Any = SaveAsRequest(
+            source_path=source_abs,
+            output_path=output_abs,
+            opid=opid_value,
+            publish=True,
+            overwrite=True,
+            keep_staged=False,
+            env=env,
+        )
     else:
-        ok = False
-        error = f"артефакт не создан или не обновлен: {output_abs}"
-        if not exit_info.ok:
-            error += f"; {exit_info}"
-
-    result = CliRunResult(
-        operation=operation,
-        ok=ok,
-        returncode=output.returncode,
-        exit_info=exit_info,
-        stdout=stdout,
-        stderr=stderr,
-        log=combined,
-        command=tuple(command),
-        opid=opid_value,
-        artifacts_dir=artifact_dir,
-        artifacts=(),
-        error=error,
-        warnings=tuple(warnings),
-        output_path=output_abs,
-        duration_s=duration_s,
+        request = ConvertProjectRequest(
+            source_path=source_abs,
+            target_path=output_abs,
+            opid=opid_value,
+            publish=True,
+            overwrite=True,
+            keep_staged=False,
+            env=env,
+        )
+    sink: Dict[str, Any] = {}
+    result = _run_headless(
+        operation,
+        request,
+        mmain=mmain,
+        timeout_s=timeout_s,
+        artifacts_root=artifacts_root_value,
+        env=env,
+        keep_staged=False,
+        allowed_roots=_allowed_policy_roots(allowed_roots),
+        legacy_runner=run_callable,
+        log_dir=log_dir,
+        staged_basename="",
+        sink=sink,
     )
-    payload = _manifest_payload(
-        {
-            "operation": result.operation,
-            "ok": result.ok,
-            "error": result.error,
-            "warnings": result.warnings,
-            "output_path": result.output_path,
-        },
-        command, opid_value, duration_s, output, exit_info)
-    _write_manifest(artifact_dir, payload)
-    return replace(result, artifacts=_list_artifacts(artifact_dir))
+    return _finalize_result(
+        operation,
+        result,
+        sink=sink,
+        log_dir=log_dir,
+        output_path=output_abs,
+    )
 
 
 def convert_project(
@@ -1239,19 +1007,21 @@ def convert_project(
         opid: Optional[str] = None,
         mmain_path: Optional[str] = None,
         artifacts_dir: Optional[str] = None,
-        run_callable: Optional[RunCallable] = None,
+        run_callable: Optional[Callable[..., Any]] = None,
         env: Optional[Mapping[str, str]] = None,
+        allowed_roots: Optional[Sequence[str]] = None,
+        artifacts_root: Optional[str] = None,
 ) -> CliRunResult:
-    """Конвертировать проект через `mmain.exe /silentmode <prt> /saveas <out>`.
+    """Конвертировать проект через `/saveas` на изолированной копии.
 
-    Успех проверяется по появлению или обновлению выходного файла: нулевой
-    код возврата без артефакта - отказ, аварийный код после записи артефакта -
-    успех с предупреждением.
+    Результат независимо проверяется библиотекой (`.xprt` - структура XML,
+    `.prt` - двоичная шапка) и только потом атомарно публикуется.
     """
     return _convert_project_impl(
         "convert_project", project_path, output_path, timeout,
         opid=opid, mmain_path=mmain_path, artifacts_dir=artifacts_dir,
-        run_callable=run_callable, env=env)
+        run_callable=run_callable, env=env, allowed_roots=allowed_roots,
+        artifacts_root=artifacts_root)
 
 
 def save_as(
@@ -1262,14 +1032,17 @@ def save_as(
         opid: Optional[str] = None,
         mmain_path: Optional[str] = None,
         artifacts_dir: Optional[str] = None,
-        run_callable: Optional[RunCallable] = None,
+        run_callable: Optional[Callable[..., Any]] = None,
         env: Optional[Mapping[str, str]] = None,
+        allowed_roots: Optional[Sequence[str]] = None,
+        artifacts_root: Optional[str] = None,
 ) -> CliRunResult:
     """Синоним `convert_project` для команды `/saveas`."""
     return _convert_project_impl(
         "save_as", project_path, output_path, timeout,
         opid=opid, mmain_path=mmain_path, artifacts_dir=artifacts_dir,
-        run_callable=run_callable, env=env)
+        run_callable=run_callable, env=env, allowed_roots=allowed_roots,
+        artifacts_root=artifacts_root)
 
 
 # ─── run_project_file ─────────────────────────────────────────────
@@ -1283,76 +1056,109 @@ def run_project_file(
         mmain_path: Optional[str] = None,
         keep_copy: bool = False,
         artifacts_dir: Optional[str] = None,
-        run_callable: Optional[RunCallable] = None,
+        output_paths: Optional[Sequence[str]] = None,
+        expected_lines: Optional[Sequence[str]] = None,
+        expected_text: Optional[str] = None,
+        run_callable: Optional[Callable[..., Any]] = None,
         env: Optional[Mapping[str, str]] = None,
+        allowed_roots: Optional[Sequence[str]] = None,
+        artifacts_root: Optional[str] = None,
 ) -> CliRunResult:
-    """Открыть копию проекта и выполнить расчет в headless-режиме.
+    """Открыть копию проекта и выполнить расчёт в headless-режиме.
 
-    Команда: `/silentmode <copy> [/setparameter endtime <N>] /start /run
-    /exitonstop`. Результат расчета по файлу не проверяется: код возврата
-    не доказывает успешный расчет, поэтому в предупреждениях это сказано.
+    Эффект подтверждается только свежим сохранённым выходом с совпавшим
+    ожиданием; без объявленного выхода результат честно ``unverified``.
     """
     _require_process_launch("run_project_file")
     timeout_s = validate_positive_number(timeout, "timeout")
-    validate_path_arg(project_path, "project_path")
+    source_abs = _validate_source_file(project_path, "project_path")
     if end_time is not None:
         end_time = validate_positive_number(end_time, "end_time")
-
+    paths = tuple(str(item) for item in (output_paths or ()))
+    lines = (
+        tuple(str(item) for item in expected_lines)
+        if expected_lines is not None else None)
+    opid_value = validate_opid(opid) if opid else generate_opid()
+    log_dir = _log_dir_for(opid_value, artifacts_dir)
+    artifacts_root_value = _artifacts_root(artifacts_dir, artifacts_root)
     mmain = _resolve_mmain_for_run(mmain_path, env, run_callable)
-    staged = stage_project_copy(
-        project_path, opid=opid, artifacts_dir=artifacts_dir)
-    command = build_run_project_command(mmain, staged.copy_path, end_time)
-
-    started = time.monotonic()
-    try:
-        output = _execute(command, timeout_s, run_callable=run_callable,
-                          env=env)
-    finally:
-        cleanup_staged(staged, keep_copy=keep_copy)
-    duration_s = time.monotonic() - started
-
-    exit_info = classify_exit_code(output.returncode)
-    stdout = decode_output(output.stdout)
-    stderr = decode_output(output.stderr)
-    _write_logs(staged.artifacts_dir, stdout, stderr)
-    combined = _combine_logs(stdout, stderr)
-    warnings = [
-        "артефакты расчета не проверены: код возврата не доказывает "
-        "успешный результат расчета",
-    ]
-    error = ""
-    ok = exit_info.ok
-    if not ok:
-        error = f"mmain.exe завершился с ошибкой: {exit_info}"
-
-    result = CliRunResult(
-        operation="run_project_file",
-        ok=ok,
-        returncode=output.returncode,
-        exit_info=exit_info,
-        stdout=stdout,
-        stderr=stderr,
-        log=combined,
-        command=tuple(command),
-        opid=staged.opid,
-        artifacts_dir=staged.artifacts_dir,
-        artifacts=(),
-        error=error,
-        warnings=tuple(warnings),
-        copy_path=staged.copy_path,
-        sidecars=staged.sidecars,
-        duration_s=duration_s,
-        staged=staged,
+    request = RunProjectRequest(
+        source_path=source_abs,
+        end_time=end_time,
+        output_paths=paths,
+        expected_text=expected_text,
+        expected_lines=lines,
+        opid=opid_value,
+        keep_staged=bool(keep_copy),
+        env=env,
     )
-    payload = _manifest_payload(
-        {
-            "operation": result.operation,
-            "ok": result.ok,
-            "error": result.error,
-            "warnings": result.warnings,
-            "copy_path": result.copy_path,
-        },
-        command, staged.opid, duration_s, output, exit_info)
-    payload["end_time"] = end_time
-    _write_manifest(staged.artifacts_dir, payload)
-    return replace(result, artifacts=_list_artifacts(staged.artifacts_dir))
+    sink: Dict[str, Any] = {}
+    result = _run_headless(
+        "run_project_file",
+        request,
+        mmain=mmain,
+        timeout_s=timeout_s,
+        artifacts_root=artifacts_root_value,
+        env=env,
+        keep_staged=bool(keep_copy),
+        allowed_roots=_allowed_policy_roots(allowed_roots),
+        legacy_runner=run_callable,
+        log_dir=log_dir,
+        staged_basename=os.path.basename(source_abs),
+        sink=sink,
+    )
+    return _finalize_result(
+        "run_project_file",
+        result,
+        sink=sink,
+        log_dir=log_dir,
+    )
+
+
+__all__ = [
+    "CliArtifactError",
+    "CliError",
+    "CliRunResult",
+    "CliTimeoutError",
+    "CliValidationError",
+    "DEFAULT_RUNNER",
+    "ExitCodeInfo",
+    "MAX_MACRO_BYTES",
+    "MmainNotFoundError",
+    "PACKMACROS_STATUS",
+    "PACKMACROS_WARNING",
+    "PROJMACROS_STATUS",
+    "PROJMACROS_WARNING",
+    "SILENT_MODE",
+    "StagedCopy",
+    "build_generate_code_command",
+    "build_load_restart_command",
+    "build_macro_command",
+    "build_open_project_command",
+    "build_pack_macro_command",
+    "build_project_macro_command",
+    "build_run_project_command",
+    "build_run_step_command",
+    "build_save_as_command",
+    "build_save_restart_command",
+    "classify_exit_code",
+    "cleanup_staged",
+    "convert_project",
+    "decode_output",
+    "default_artifacts_dir",
+    "ensure_closeapp",
+    "find_mmain",
+    "format_number",
+    "generate_opid",
+    "require_process_launch",
+    "run_macro",
+    "run_project_file",
+    "save_as",
+    "stage_project_copy",
+    "validate_arg",
+    "validate_macro_text",
+    "validate_name",
+    "validate_opid",
+    "validate_path_arg",
+    "validate_positive_number",
+]

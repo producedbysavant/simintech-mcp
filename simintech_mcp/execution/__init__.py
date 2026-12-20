@@ -26,6 +26,13 @@ from .planner import (
     plan_tool,
     tool_inventory,
 )
+from .workspaces import (
+    FileWorkspace,
+    WorkingRevision,
+    open_workspace,
+    registry as workspace_registry,
+    workspace_summary,
+)
 from .service import (
     ProbeRecord,
     capability_context,
@@ -39,6 +46,7 @@ from .service import (
     require_com,
     require_process_launch,
     session_snapshot,
+    workspace_snapshot,
 )
 
 __all__ = [
@@ -48,6 +56,7 @@ __all__ = [
     "ExecutionMode",
     "ExecutionPolicy",
     "FILE_LOCAL_TOOLS",
+    "FileWorkspace",
     "NO_COM_ENV",
     "PASSIVE_TOOLS",
     "PolicyConfigurationError",
@@ -57,6 +66,7 @@ __all__ = [
     "RouteKind",
     "RoutePlan",
     "VARIANT_TOOLS",
+    "WorkingRevision",
     "all_tool_names",
     "capability_context",
     "clear_probe",
@@ -73,5 +83,9 @@ __all__ = [
     "require_process_launch",
     "session_snapshot",
     "tool_inventory",
+    "open_workspace",
     "validate_configuration",
+    "workspace_registry",
+    "workspace_snapshot",
+    "workspace_summary",
 ]
