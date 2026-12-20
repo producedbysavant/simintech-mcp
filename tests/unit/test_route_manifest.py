@@ -549,3 +549,9 @@ def test_report_blocks_live_com_routes_without_live_or_project():
         "available_now"] is True
     assert live_no_project["routes"]["open_project:live"][
         "available_now"] is True
+
+    unknown_project = caps.capabilities_structure(
+        caps.CapabilityContext(live=True), mode=policy)
+    route_unknown = unknown_project["routes"]["get_block_params:live"]
+    assert route_unknown["available_now"] is False
+    assert "project_open=unknown" in route_unknown["blocked_by_context"]

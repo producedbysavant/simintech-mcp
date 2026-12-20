@@ -910,11 +910,14 @@ def _context_block_reasons(
             and context_values.get("live") is False):
         reasons.append("live=False")
     tool_name = variant.id.split(":", 1)[0]
+    project_open = context_values.get("project_open")
     if (backend == route_manifest.BACKEND_COM
             and "live" in variant.required_contexts
-            and tool_name not in _PROJECT_INDEPENDENT_LIVE_TOOLS
-            and context_values.get("project_open") is False):
-        reasons.append("project_open=False")
+            and tool_name not in _PROJECT_INDEPENDENT_LIVE_TOOLS):
+        if project_open is False:
+            reasons.append("project_open=False")
+        elif project_open is None:
+            reasons.append("project_open=unknown")
     return tuple(reasons)
 
 
