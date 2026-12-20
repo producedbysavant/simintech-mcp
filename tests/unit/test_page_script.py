@@ -678,3 +678,135 @@ def test_refuse_contour_failure_passes_successful_outcomes():
     for kind in (OUTCOME_OK, OUTCOME_MODEL_NOT_RUNNING):
         page_script.refuse_contour_failure(
             ContourOutcome(kind=kind, lines=[]), failed="не важно")
+
+
+# ─── Сброс кэшей после контура и свежесть имён ───────────────────────────────
+
+
+@pytest.mark.parametrize("runner_name", ["run_contour", "run_metadata"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_contour_resets_caches_on_any_outcome(
+        monkeypatch, tmp_path, runner_name, fail):
+    """После контура кэши страницы и снимка сбрасываются, включая отказ."""
+    from fastmcp.exceptions import ToolError
+    from simintech_api.core.script_bridge import PageRunResult
+    from simintech_api.exceptions import ScriptBridgeError
+    from simintech_api.script_probe import OUTCOME_OK
+
+    from simintech_mcp import page_index, project_snapshot
+
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+
+    class _Bridge:
+        def _run(self):
+            if fail:
+                raise ScriptBridgeError("мост отказал")
+            return PageRunResult(
+                outcome=ContourOutcome(kind=OUTCOME_OK, lines=[]),
+                restored_script="")
+
+        def run_page_script(self, body, result_path):
+            return self._run()
+
+        def run_page_script_init(self, body, result_path):
+            return self._run()
+
+    monkeypatch.setattr(page_script, "bridge", lambda: _Bridge())
+    page = _FakePage(["k_0"])
+    first = page_index.for_page(page)
+
+    calls = []
+    real_page_clear = page_index.clear
+
+    def spy_page_clear():
+        calls.append("page_index")
+        real_page_clear()
+
+    real_snapshot_clear = project_snapshot.clear_cache
+
+    def spy_snapshot_clear():
+        calls.append("project_snapshot")
+        real_snapshot_clear()
+
+    monkeypatch.setattr(page_index, "clear", spy_page_clear)
+    monkeypatch.setattr(project_snapshot, "clear_cache", spy_snapshot_clear)
+
+    runner = getattr(page_script, runner_name)
+    if fail:
+        with pytest.raises(ToolError) as exc:
+            runner("x();", failed="не выполнено")
+        assert "не выполнено" in str(exc.value)
+    else:
+        outcome, _restored = runner("x();", failed="не выполнено")
+        assert outcome.kind == OUTCOME_OK
+    assert calls == ["page_index", "project_snapshot"]
+    assert page_index.for_page(page) is not first, "кэш страницы не сброшен"
+
+
+def test_object_names_keeps_placeholder_for_unreadable_name(monkeypatch):
+    """Исключение `get_name` даёт `(без имени)`, даже при запасном свойстве."""
+    monkeypatch.setattr(session, "_client", None)
+
+    class _BrokenName:
+        def get_name(self):
+            raise RuntimeError("Name не читается")
+
+    class _FallbackName(_BrokenName):
+        def get_property(self, name):
+            return "скрытое имя"
+
+    class _Page:
+        def get_blocks(self):
+            return [_Named("k_0"), _BrokenName(), _FallbackName()]
+
+    class _Project:
+        id = 7
+
+        def get_current_page(self):
+            return _Page()
+
+    monkeypatch.setattr(session, "_project", _Project())
+
+    assert page_script.object_names() == [
+        "k_0", "(без имени)", "(без имени)"]
+
+
+@pytest.mark.anyio
+async def test_object_names_refreshes_after_contour_on_same_page(
+        monkeypatch, tmp_path):
+    """Снимок «после» строит свежий индекс, а не повторяет кэш «до»."""
+    from simintech_api.core.script_bridge import PageRunResult
+    from simintech_api.script_probe import OUTCOME_OK
+
+    class _MutablePage:
+        def __init__(self, names):
+            self.items = [_Named(name) for name in names]
+
+        def get_blocks(self):
+            return list(self.items)
+
+    page = _MutablePage(["k_0"])
+
+    class _SamePageProject:
+        id = 7
+
+        def get_current_page(self):
+            return page
+
+    class _Adds(_BridgeRuns):
+        outcome = _outcome(OUTCOME_OK)
+        restored = ""
+
+        def run_page_script(self, body, result_path):
+            page.items.append(_Named("Субмодель_0"))
+            return PageRunResult(
+                outcome=type(self).outcome, restored_script="")
+
+    _install(monkeypatch, tmp_path, _Adds, project=_SamePageProject())
+    assert page_script.object_names() == ["k_0"]
+
+    text = _text(await mcp.call_tool("run_page_script", {"script": "x();"}))
+
+    assert "было 1" in text and "стало 2" in text
+    assert "Субмодель_0" in text
+    assert page_script.object_names() == ["k_0", "Субмодель_0"]

@@ -15,9 +15,45 @@ from __future__ import annotations
 import re
 from typing import Any, List, NamedTuple, Optional, Tuple
 
-from simintech_api.exceptions import PortError
-
+from .. import page_index
+from ..port_probe import (  # noqa: F401  (реэкспорт под прежними именами)
+    as_port_id,
+    endpoint_error,
+    port_count,
+    port_exists,
+    raw_port_count,
+    raw_port_id,
+)
 from .blocks import block_by_id
+
+#: Имена, реэкспортируемые для `wires` и тестов: помощники портов пришли из
+#: `port_probe`, а разбор тел и скан линий живут здесь.
+__all__ = [
+    "EMPTY_WIRE_END",
+    "WIRE_TYPE_ID",
+    "BranchReply",
+    "DropReply",
+    "RemoveReply",
+    "as_port_id",
+    "block_caption",
+    "connect_branch_body",
+    "disconnect_wire_body",
+    "endpoint_error",
+    "int_after_eq",
+    "page_has_block_id",
+    "page_wire_ids",
+    "parse_branch_reply",
+    "parse_drop_reply",
+    "parse_orphan_lines",
+    "parse_remove_reply",
+    "port_count",
+    "port_exists",
+    "raw_port_count",
+    "raw_port_id",
+    "remove_block_body",
+    "vanished_wires",
+    "wire_scan_lines",
+]
 
 #: Тип объекта «линия связи» в переборе страницы (`getobjtypeid`): замер
 #: 07.10.2026 - линии дают 101, блоки 100, субмодели 102.
@@ -62,69 +98,6 @@ def wire_scan_lines(indent: str, *, on_empty: Optional[List[str]] = None,
         body.append("    end;")
     body += ["  end;", "end;"]
     return [indent + line for line in body]
-
-
-def as_port_id(value: Any) -> int:
-    """COM-значение в int: comtypes может вернуть вариант с `.value`."""
-    if hasattr(value, "value"):
-        value = value.value
-    return int(value)
-
-
-def raw_port_id(block: Any, method: str, index: int) -> Optional[int]:
-    """Id порта через сырой COM-вызов; None, если клиента нет.
-
-    В отличие от `Block.get_out_port`, сырой `GetOutPort` не вызывает
-    `BlockAfterEdit`: preflight только читает и не трогает порты.
-    """
-    client = getattr(block, "client", None)
-    if client is None:
-        return None
-    return as_port_id(client.call(method, block.id, index))
-
-
-def port_exists(block: Any, index: int, output: bool) -> bool:
-    """Есть ли направленный порт с таким индексом, без мутаций."""
-    method = "GetOutPort" if output else "GetInPort"
-    raw = raw_port_id(block, method, index)
-    if raw is not None:
-        return raw != 0
-    getter = block.get_out_port if output else block.get_in_port
-    try:
-        getter(index)
-        return True
-    except PortError:
-        return False
-
-
-def port_count(block: Any, output: bool) -> Optional[int]:
-    """Сколько направленных портов; None, если счёт прочитать нельзя."""
-    try:
-        total = int(block.get_port_count())
-        return sum(1 for index in range(total)
-                   if port_exists(block, index, output))
-    except Exception:                                          # noqa: BLE001
-        return None
-
-
-def endpoint_error(block: Any, name: str, index: int,
-                   output: bool) -> Optional[str]:
-    """Почему порт не годится для `connect`; None: годится."""
-    if port_exists(block, index, output):
-        return None
-    kind = "выходных" if output else "входных"
-    detail = f"у блока {name!r} нет {kind} портов с индексом {index}"
-    count = port_count(block, output)
-    if count is None:
-        detail += f"; количество {kind} портов прочитать не удалось"
-    else:
-        detail += f"; доступно {kind} портов: {count} (индексы 0-based"
-        if count:
-            detail += f", допустимо 0..{count - 1}"
-        detail += ")"
-    detail += ("; если порт ненаправленный или электрический, используйте "
-               "connect_ports")
-    return detail
 
 
 def disconnect_wire_body(src_id: int, out_index: int,
@@ -309,18 +282,16 @@ def block_caption(page: Any, block_id: int) -> str:
 
     Не нашли блок среди блоков страницы - называем id и говорим об этом:
     источник линии может лежать на другой странице, и выдать id за имя было
-    бы догадкой.
+    бы догадкой. Имя берётся из того же индекса, без повторного `get_name`.
     """
     try:
-        block = block_by_id(page, block_id)
+        index = page_index.for_page(page)
+        block = index.by_id(block_id)
     except Exception:                                             # noqa: BLE001
-        block = None
+        return f"id={block_id} (имя среди блоков страницы не найдено)"
     if block is None:
         return f"id={block_id} (имя среди блоков страницы не найдено)"
-    try:
-        name = block.get_name()
-    except Exception:                                             # noqa: BLE001
-        name = ""
+    name = index.name_of(block)
     return (f"'{name}' (id={block_id})" if name
             else f"id={block_id} (имя блока не прочиталось)")
 

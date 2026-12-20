@@ -17,13 +17,13 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from fastmcp.exceptions import ToolError
 from simintech_api import Block, Page
 
-from .. import runtime, session
+from .. import page_index, runtime, session
 from ..app import mcp
 from ..geometry import CHAR_WIDTH_ESTIMATE
 from ..rules import (MEMORY_WIDTH_CLASSES, NPORT_BLOCK_WIDTH,
                      NPORT_SIZE_CLASSES, PORT_HEIGHT_CLASSES,
                      PORT_ROW_HEIGHT, ROW_HEIGHT_CLASSES, required_height)
-from .blocks import read_port_counts, read_port_names, resolve_block
+from .blocks import read_port_counts, read_port_names
 from .layout import first_point, overlap_report
 from .page_script import (
     activate_or_refuse,
@@ -126,7 +126,9 @@ def _port_pin(block: Block) -> Tuple[Any, Any]:
 
 
 def _plan_signal_width(block: Block, where: str,
-                       lines: List[str], plan: List[_SizeFix]) -> None:
+                       lines: List[str], plan: List[_SizeFix],
+                       *, name: Optional[str] = None,
+                       class_name: Optional[str] = None) -> None:
     """Запланировать ширину по подписи и высоту порт-блока по строкам.
 
     Для порт-блоков и блоков памяти (`_FIT_WIDTH_CLASSES`). Ширина — по
@@ -138,15 +140,21 @@ def _plan_signal_width(block: Block, where: str,
     привести ось к «Значению». У блоков памяти высота правилом не
     ограничена. Пин запоминается для компенсации центра. Записи здесь
     нет: саму правку применяет общий прогон страницы.
+
+    `name` и `class_name` приходят из индекса страницы (`PageIndex`):
+    повторных COM-чтений имени и класса у блоков нет. Без них (прямой
+    вызов) значения читаются у блока, как прежде.
     """
-    try:
-        name = block.get_name()
-    except Exception:                                         # noqa: BLE001
-        name = f"id={block.id}"
-    try:
-        class_name = str(block.class_name).strip()
-    except Exception:                                         # noqa: BLE001
-        class_name = ""
+    if name is None:
+        try:
+            name = block.get_name()
+        except Exception:                                     # noqa: BLE001
+            name = f"id={block.id}"
+    if class_name is None:
+        try:
+            class_name = str(block.class_name).strip()
+        except Exception:                                     # noqa: BLE001
+            class_name = ""
     names = read_port_names(block)
     if names is None:
         lines.append(f"{where}: {name}: PortNames не читается - ширина и "
@@ -197,7 +205,8 @@ def _plan_signal_width(block: Block, where: str,
 
 
 def _plan_in_rows_height(block: Block, class_name: str, where: str,
-                         lines: List[str], plan: List[_SizeFix]) -> None:
+                         lines: List[str], plan: List[_SizeFix],
+                         *, name: Optional[str] = None) -> None:
     """Запланировать высоту блока с построчными входами — 16 px на **вход**.
 
     Правило владельца (07.10.2026): «16 px (2 квадратика) на 1 порт».
@@ -220,10 +229,11 @@ def _plan_in_rows_height(block: Block, class_name: str, where: str,
     «Значению». Записи здесь нет: саму правку применяет общий прогон
     страницы.
     """
-    try:
-        name = block.get_name()
-    except Exception:                                         # noqa: BLE001
-        name = f"id={block.id}"
+    if name is None:
+        try:
+            name = block.get_name()
+        except Exception:                                     # noqa: BLE001
+            name = f"id={block.id}"
     try:
         in_ports, out_ports = read_port_counts(block)
     except Exception as exc:                                  # noqa: BLE001
@@ -316,8 +326,14 @@ def _apply_size_plan(page: Page, where: str, lines: List[str],
     token = "AUTO" + uuid.uuid4().hex[:12]
     body = (_size_fixes_body(plan)
             + install_body(script_targets or [], token))
-    outcome, _restored = run_contour(body,
-                                     failed="записать габариты не удалось")
+    try:
+        outcome, _restored = run_contour(
+            body, failed="записать габариты не удалось")
+    finally:
+        # Контур мог изменить состояние страницы; индекс пересобирается до
+        # подтверждения и отчёта о наложениях, независимо от обвязки ядра и
+        # подмены `run_contour` в тестах.
+        page_index.invalidate(page)
     refuse_contour_failure(
         outcome, failed="габариты не записаны",
         unsure="габариты не подтверждены",
@@ -459,16 +475,14 @@ def _walk_pages(project: Any, main: Page,
                          f"обхожу.")
             return
         try:
-            blocks = page.get_blocks()
+            entries = page_index.for_page(page).entries
         except Exception as exc:                              # noqa: BLE001
             lines.append(f"{label}: блоки не перечислить "
                          f"({type(exc).__name__}: {exc}).")
             return
-        for block in blocks:
-            try:
-                class_name = str(block.class_name).strip()
-            except Exception:                                 # noqa: BLE001
-                continue
+        for entry in entries:
+            block = entry.block
+            class_name = entry.class_name.strip()
             if class_name != "Субмодель":
                 continue
             try:
@@ -481,10 +495,7 @@ def _walk_pages(project: Any, main: Page,
             if sub.id in seen:
                 continue
             seen.add(sub.id)
-            try:
-                sub_name = block.get_name()
-            except Exception:                                 # noqa: BLE001
-                sub_name = str(block.id)
+            sub_name = entry.name if entry.name_ok else str(block.id)
             sub_label = f"{label} → субмодель '{sub_name}'"
             found.append((sub, sub_label))
             walk(sub, sub_label, depth + 1)
@@ -623,22 +634,25 @@ def _fit_page_sizes(page: Page, where: str, affected: List[Any],
     изменённых блоков: рост высоты мог накрыть соседа.
     """
     try:
-        blocks = page.get_blocks()
+        entries = page_index.for_page(page).entries
     except Exception as exc:                                  # noqa: BLE001
         lines.append(f"{where}: блоки не перечислить "
                      f"({type(exc).__name__}: {exc}).")
         return 0, False
     plan: List[_SizeFix] = []
     scripts: List[Tuple[Any, str]] = []
-    for block in blocks:
-        try:
-            class_name = str(block.class_name).strip()
-        except Exception:                                     # noqa: BLE001
+    for entry in entries:
+        block = entry.block
+        class_name = entry.class_name.strip()
+        if not class_name:
             continue
+        entry_name = entry.name if entry.name_ok else f"id={entry.block_id}"
         if class_name in _FIT_WIDTH_CLASSES:
-            _plan_signal_width(block, where, lines, plan)
+            _plan_signal_width(block, where, lines, plan,
+                               name=entry_name, class_name=class_name)
         elif class_name in ROW_HEIGHT_CLASSES:
-            _plan_in_rows_height(block, class_name, where, lines, plan)
+            _plan_in_rows_height(block, class_name, where, lines, plan,
+                                 name=entry_name)
         if (script_text(class_name) is not None
                 and script_state(block) == "empty"):
             scripts.append((block, class_name))
@@ -873,9 +887,11 @@ def fit_value_labels_page(page: Page, where: str,
             return 0
     pairs = _constlabel_parents(text)
     moved = 0
+    index = page_index.for_page(page) if pairs else None
     for label_name, parent_name in pairs.items():
-        label = resolve_block(page, label_name)
-        parent = resolve_block(page, parent_name)
+        assert index is not None
+        label = index.resolve(label_name)
+        parent = index.resolve(parent_name)
         if label is None or parent is None:
             lines.append(f"{where}: подпись «{label_name}» или её блок "
                          f"«{parent_name}» не найдены — не тронута.")

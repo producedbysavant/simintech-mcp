@@ -17,9 +17,9 @@ from simintech_api.exceptions import ScriptBridgeError
 
 from .. import runtime, session
 from ..app import mcp
+from ..project_snapshot import SnapshotError, snapshot_for_project
 from .blocks import missing_block, resolve_block, resolved_name
 from .page_script import describe_outcome, refuse_contour_failure, run_contour
-from .xprt import snapshot_xprt
 
 
 #: Имя свойства скрипта блока в языке и выгрузке.
@@ -105,7 +105,16 @@ def get_block_script(block: str) -> str:
         class_name = ""
     marked = f"'{name}'" + (f" [{class_name}]" if class_name else "")
     try:
-        script = parse_xprt_block_script(snapshot_xprt(project), name)
+        snapshot = snapshot_for_project(project)
+        xml_text = snapshot.xml_text()
+    except SnapshotError as exc:
+        raise ToolError(
+            f"прочитать скрипт блока {marked} не удалось: {exc}. Снимок "
+            f"выгрузки не создан или не прочитан: повторный вызов после "
+            f"`save_project`/переоткрытия может помочь; проект этим вызовом "
+            f"не тронут.") from exc
+    try:
+        script = parse_xprt_block_script(xml_text, name)
     except ScriptBridgeError as exc:
         raise ToolError(
             f"прочитать скрипт блока {marked} не удалось: {exc}. Снимок "

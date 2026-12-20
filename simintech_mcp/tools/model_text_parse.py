@@ -12,9 +12,10 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from fastmcp.exceptions import ToolError
+from simintech_api import Page as _RealPage
 from simintech_api.core.block import Block
 from simintech_api.core.port import Port
 from simintech_api.script_probe import (
@@ -22,7 +23,7 @@ from simintech_api.script_probe import (
     OUTCOME_OK,
 )
 
-from .. import session
+from .. import page_index, session
 from .page_script import run_contour
 from .wires import EMPTY_WIRE_END
 
@@ -174,7 +175,7 @@ def wire_probe_body(wire_ids: "List[int]") -> str:
     return "\n".join(lines) + "\n"
 
 
-def wire_probe_lines() -> "Optional[List[str]]":
+def wire_probe_lines(index: "Optional[Any]" = None) -> "Optional[List[str]]":
     """Строки подписи о ветвях - отдельным прогоном контура.
 
     Прогон отдельный от выгрузки намеренно (находка ревью PR #154): в общем
@@ -185,10 +186,15 @@ def wire_probe_lines() -> "Optional[List[str]]":
 
     Пустой список линий сбоем **не** является - это «ветвей нет»: провода
     на странице отсутствуют, и прогон не запускается вовсе.
+
+    `index` передаётся вызывающим, у которого уже есть индекс страницы:
+    повторного скана блоков нет, список линий берётся из `wire_ids()`.
     """
     try:
-        page = session.ensure_project().get_current_page()
-        wire_ids = [wire.id for wire in page.get_wires()]
+        if index is None:
+            page = session.ensure_project().get_current_page()
+            index = page_index.for_page(page)
+        wire_ids = list(index.wire_ids())
     except Exception:                                         # noqa: BLE001
         return None
     if not wire_ids:
@@ -348,7 +354,7 @@ def branch_lines(probe: "Optional[Dict[int, Tuple[str, str, int, int]]]",
     return "\n".join(lines) + "\n"
 
 
-def identity_notes(blocks: "List[Block]",
+def identity_notes(blocks: "Iterable[Any]",
                    probe: "Optional[Dict[int, Tuple[str, str, int, int]]]"
                    ) -> str:
     """Подписи идентичности - одним обходом блоков.
@@ -357,21 +363,32 @@ def identity_notes(blocks: "List[Block]",
     адресации, - а адресация строится, только если ветви на странице есть:
     перебор портов ходит в COM, и на странице без ветвей это была бы плата ни
     за что (находки ревью PR #154 - двойное чтение имён и жадная адресация).
+
+    `blocks` - либо строки индекса страницы (`IndexedBlock`: имя и класс из
+    индекса, без повторных COM-чтений), либо сами блоки (прямой вызов).
     """
     cells: "List[str]" = []
     unread: "List[str]" = []
     needs_ports = probe is not None and any(
         data[2] != 0 and data[1] != EMPTY_WIRE_END for data in probe.values())
     addressing: "Dict[Tuple[int, int], str]" = {}
-    for block in blocks:
-        try:
-            name = block.get_name()
-        except Exception:                                     # noqa: BLE001
-            continue
-        try:
-            is_cell = block.class_name in MEMORY_CELL_CLASSES
-        except Exception:                                     # noqa: BLE001
-            is_cell = False
+    for item in blocks:
+        if isinstance(item, page_index.IndexedBlock):
+            if not item.name_ok:
+                continue
+            block = item.block
+            name = item.name
+            is_cell = item.class_name in MEMORY_CELL_CLASSES
+        else:
+            block = item
+            try:
+                name = block.get_name()
+            except Exception:                                 # noqa: BLE001
+                continue
+            try:
+                is_cell = block.class_name in MEMORY_CELL_CLASSES
+            except Exception:                                 # noqa: BLE001
+                is_cell = False
         if is_cell:
             try:
                 raw = block.get_property("PortNames")
@@ -524,7 +541,8 @@ def demux_out_of_range_wires(model_text: str) -> "List[str]":
         match = re.search(r"\btype\s*=\s*\"([^\"]+)\"", top)
         if match and match.group(1).strip() != "wire":
             declared.setdefault(name.casefold(), match.group(1).strip())
-    page = None
+    page: "Optional[Any]" = None
+    index: "Optional[page_index.PageIndex]" = None
     classes: "Dict[str, Optional[str]]" = {}
     bad: "List[str]" = []
     for name, src, _dst in wires:
@@ -546,15 +564,22 @@ def demux_out_of_range_wires(model_text: str) -> "List[str]":
                 try:
                     if page is None:
                         page = session.ensure_project().get_current_page()
-                    target = page.find_block(block)
+                        index = page_index.for_page(page)
+                    assert index is not None
+                    target = index.by_name(block)
                     if target is None:
-                        for candidate in page.get_blocks():
-                            try:
-                                if str(candidate.get_name()).casefold() == key:
-                                    target = candidate
-                                    break
-                            except Exception:                  # noqa: BLE001
-                                continue
+                        for entry in index.entries:
+                            if (entry.name_ok
+                                    and entry.name.casefold() == key):
+                                target = entry.block
+                                break
+                    if target is None and not isinstance(page, _RealPage):
+                        # Подделки адресуют блок ключом `find_block`, который
+                        # может не совпадать с Name; живая страница сюда не
+                        # попадает, лишнего COM-скана нет.
+                        finder = getattr(page, "find_block", None)
+                        if callable(finder):
+                            target = cast(Any, finder(block))
                     if target is None:
                         raise ToolError(
                             f"источник '{block}' для ветви {name} не найден ни "

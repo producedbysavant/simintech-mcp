@@ -147,6 +147,8 @@ _MODULE_TAGS = {
     "blocks": "blocks",
     "wires": "wires",
     "layout": "layout",
+    "apply_edits": "blocks",
+    "cli_ops": "cli",
     "check_model": "check",
     "project": "project",
     "simulation": "simulate",

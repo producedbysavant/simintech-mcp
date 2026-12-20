@@ -137,6 +137,24 @@ _FATAL_HRESULT = 0x8000FFFF
 #: сбоя. None - сессия рабочая; снимает только `disconnect`.
 _degraded: Optional[str] = None
 
+#: Поколение изменений текущего проекта. Растёт на каждой успешной правке
+#: (`mark_mutated`), при смене проекта (`set_project`) и при сбросе клиента
+#: (`clear_client`). Кэш `PageIndex` и снимок проекта ключуются поколением:
+#: запись прежнего поколения гарантированно не отдаётся после мутации.
+_generation: int = 0
+
+
+def generation() -> int:
+    """Текущее поколение правок сессии (0 до первой мутации)."""
+    return _generation
+
+
+def bump_generation() -> int:
+    """Отметить изменение состояния проекта и вернуть новое поколение."""
+    global _generation
+    _generation += 1
+    return _generation
+
 
 def is_fatal_com_error(exc: BaseException) -> bool:
     """Фатальный сбой COM: продолжать в этой сессии mmain нельзя.
@@ -213,6 +231,7 @@ def clear_client() -> None:
     """
     global _client
     _client = None
+    bump_generation()
     com_mutex.release()
 
 
@@ -441,6 +460,7 @@ def set_project(project: Optional[Project],
             не открыт (тогда настроек рядом с ним нет).
     """
     global _project, _project_path, _project_stamp, _unsaved
+    bump_generation()
     _project = project
     _project_path = source_path
     _project_stamp = _file_stamp(source_path)
@@ -557,6 +577,7 @@ def mark_mutated() -> None:
     """
     global _unsaved
     _unsaved = True
+    bump_generation()
     from . import model_store
     model_store.bump_generation()
 
