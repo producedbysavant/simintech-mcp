@@ -45,7 +45,10 @@ _COM_EXECUTOR = ThreadPoolExecutor(max_workers=1,
                                    thread_name_prefix="simintech-com")
 
 #: Сколько ждать освобождения замка на COM-потоке при выходе сервера.
-SHUTDOWN_TIMEOUT = 3.0
+#: Больше суммы grace/kill-ожиданий библиотечного shutdown (5 + 2 с):
+#: иначе исправный shutdown не успевал бы снять аренду и файлы владельца,
+#: а os._exit оставлял бы в Temp диагностику активного мёртвого PID.
+SHUTDOWN_TIMEOUT = 8.0
 
 #: Точка выхода процесса: подменяется в тестах, чтобы не убить pytest.
 _exit_process = os._exit
@@ -55,12 +58,25 @@ def _release_session_on_com_thread() -> None:
     """Освободить замок COM-сессии из потока-владельца.
 
     Мьютекс Windows отпускается только владеющим потоком, а владелец:
-    единственный поток `_COM_EXECUTOR`. Клиент здесь забывается; процесс
-    OWNED-сессии не завершается, его снимает job-объект при выходе процесса.
+    единственный поток `_COM_EXECUTOR`. При живой OWNED-сессии выполняется
+    библиотечный `shutdown()`: он завершает свой процесс по идентичности и
+    отпускает аренду профиля только после подтверждённой очистки. Простое
+    забывание клиента оставляло аренду и state/owner-файлы после os._exit,
+    и следующий сервер видел занятый профиль или устаревшую диагностику.
     """
     try:
         from . import session
-        session.clear_client()
+        client = session.current_client()
+        if client is None:
+            session.clear_client(release_lock=False)
+            return
+        shutdown = getattr(client, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:                              # noqa: BLE001
+                pass
+        session.clear_client(release_lock=False)
     except Exception:                                      # noqa: BLE001
         pass
 
@@ -324,6 +340,8 @@ def _force_rescue() -> str:
     global _stuck_call
     from . import session as _session
 
+    stuck = _stuck_call
+    stuck_future = getattr(stuck, "future", None) if stuck is not None else None
     client: Any = cast(Any, _session.current_client())  # pyright: ignore
     pid = getattr(client, "session_pid", None) if client is not None else None
     owned = False
@@ -417,6 +435,28 @@ def _force_rescue() -> str:
     # только из него, поэтому спасательный путь состояние сбрасывает, а
     # замок не трогает и честно называет это в ответе.
     _session.reset_session(release_lock=False)
+    if (stuck_future is not None and not stuck_future.done()
+            and client is not None):
+        # Освободить аренду может только COM-поток-владелец. Когда зависший
+        # future всё же завершится (например, после снятия своего процесса),
+        # callback выполнится в этом потоке и выполнит shutdown клиента.
+        def _cleanup_after_stuck(
+                _future: Any, _client: Any = client) -> None:
+            try:
+                shutdown = getattr(_client, "shutdown", None)
+                if callable(shutdown):
+                    shutdown()
+                else:
+                    release = getattr(_client, "disconnect", None)
+                    if callable(release):
+                        release()
+            except Exception:                              # noqa: BLE001
+                pass
+
+        try:
+            stuck_future.add_done_callback(_cleanup_after_stuck)
+        except Exception:                                      # noqa: BLE001
+            pass
     _stuck_call = None
     lock_note = ""
     try:
