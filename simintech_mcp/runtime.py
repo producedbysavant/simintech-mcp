@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import sys
 import threading
@@ -29,6 +30,8 @@ from types import FunctionType
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, cast
 
 from fastmcp.exceptions import ToolError
+
+from . import execution
 
 
 # ─── Поток для COM ────────────────────────────────────────────────
@@ -42,7 +45,10 @@ _COM_EXECUTOR = ThreadPoolExecutor(max_workers=1,
                                    thread_name_prefix="simintech-com")
 
 #: Сколько ждать освобождения замка на COM-потоке при выходе сервера.
-SHUTDOWN_TIMEOUT = 3.0
+#: Больше суммы grace/kill-ожиданий библиотечного shutdown (5 + 2 с):
+#: иначе исправный shutdown не успевал бы снять аренду и файлы владельца,
+#: а os._exit оставлял бы в Temp диагностику активного мёртвого PID.
+SHUTDOWN_TIMEOUT = 8.0
 
 #: Точка выхода процесса: подменяется в тестах, чтобы не убить pytest.
 _exit_process = os._exit
@@ -52,14 +58,60 @@ def _release_session_on_com_thread() -> None:
     """Освободить замок COM-сессии из потока-владельца.
 
     Мьютекс Windows отпускается только владеющим потоком, а владелец:
-    единственный поток `_COM_EXECUTOR`. Клиент здесь забывается; процесс
-    OWNED-сессии не завершается, его снимает job-объект при выходе процесса.
+    единственный поток `_COM_EXECUTOR`. При живой OWNED-сессии выполняется
+    библиотечный `shutdown()`: он завершает свой процесс по идентичности и
+    отпускает аренду профиля только после подтверждённой очистки. Простое
+    забывание клиента оставляло аренду и state/owner-файлы после os._exit,
+    и следующий сервер видел занятый профиль или устаревшую диагностику.
     """
     try:
         from . import session
-        session.clear_client()
+        client = session.current_client()
+        if client is None:
+            session.clear_client(release_lock=False)
+            return
+        shutdown = getattr(client, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:                              # noqa: BLE001
+                pass
+        session.clear_client(release_lock=False)
     except Exception:                                      # noqa: BLE001
         pass
+
+
+def _com_session_active() -> bool:
+    """Есть ли живая COM-сессия или взятый замок, требующие освобождения.
+
+    Пассивный выход не трогает COM-пул: если сессия и замок не создавались
+    (строгий режим, только файловые и пассивные инструменты), задание в
+    `_COM_EXECUTOR` не отправляется.
+    """
+    try:
+        from . import session as _session
+        current_client: Any = cast(Any, _session.current_client())  # pyright: ignore
+        current_project: Any = cast(Any, _session.current_project())  # pyright: ignore
+        current_pack: Any = cast(Any, _session.current_pack())  # pyright: ignore
+        if (current_client is not None
+                or current_project is not None
+                or current_pack is not None):
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    try:
+        from . import session as _session_lock
+        if _session_lock.profile_lock_held():
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    try:
+        from . import com_mutex
+        if com_mutex.is_held():
+            return True
+    except Exception:                                         # noqa: BLE001
+        pass
+    return False
 
 
 def shutdown_server() -> None:
@@ -69,21 +121,30 @@ def shutdown_server() -> None:
     клиента оставляло осиротевший сервер, и его мьютекс запирал следующий
     (замер 02.12.2026: семь серверов, замок держал старый PID).
 
-    Замок пытается отпустить владеющий поток, но не дольше
+    Если COM-сессия и замок не использовались, задание в COM-пул не
+    отправляется: пассивный выход завершает процесс без COM. При живой
+    сессии замок пытается отпустить владеющий поток, но не дольше
     `SHUTDOWN_TIMEOUT`. Если поток занят зависшим COM-вызовом, отпустить
     мьютекс из другого потока нельзя; тогда процесс завершается, и мьютекс
     освобождает система.
     """
-    future: Optional["Future[Any]"] = None
     try:
-        future = _COM_EXECUTOR.submit(_release_session_on_com_thread)
-    except RuntimeError:
-        future = None
-    if future is not None:
+        from . import cli_engine as _cli_engine
+        _cli_engine.cancel_active_runs()
+        _cli_engine.wait_active_runs(5.0)
+    except Exception:                                      # noqa: BLE001
+        pass
+    future: Optional["Future[Any]"] = None
+    if _com_session_active():
         try:
-            future.result(timeout=SHUTDOWN_TIMEOUT)
-        except Exception:                                  # noqa: BLE001
-            pass
+            future = _COM_EXECUTOR.submit(_release_session_on_com_thread)
+        except RuntimeError:
+            future = None
+        if future is not None:
+            try:
+                future.result(timeout=SHUTDOWN_TIMEOUT)
+            except Exception:                              # noqa: BLE001
+                pass
     _COM_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _exit_process(0)
 
@@ -264,18 +325,24 @@ def _mark_fatal(exc: BaseException) -> None:
 
 
 def _force_rescue() -> str:
-    """Снять зависшую сессию **без COM**: свой процесс по PID и сброс.
+    """Снять зависшую сессию **без COM**: свой процесс по идентичности и сброс.
 
     Спасательный инструмент (`disconnect`) иначе встал бы в очередь за
     зависшим вызовом на единственном COM-потоке и не выполнился бы никогда
     (находка ревью 19.11.2026). COM здесь не трогается: через мёртвый прокси
     любой вызов только добавил бы ожидания. Снимается **свой** процесс
-    (`ownership=OWNED`); чужой или неподтверждённый не трогается.
+    (`ownership=OWNED`) только по зафиксированной идентичности (PID, время
+    создания, путь) через библиотечное `terminate_owned_process`: кэш
+    `session_pid` без проверки текущего процесса не даёт права на
+    `taskkill`, иначе переиспользованный PID убил бы чужое дерево. Чужой
+    или неподтверждённый процесс не трогается.
     """
     global _stuck_call
     from . import session as _session
 
-    client = _session.current_client()
+    stuck = _stuck_call
+    stuck_future = getattr(stuck, "future", None) if stuck is not None else None
+    client: Any = cast(Any, _session.current_client())  # pyright: ignore
     pid = getattr(client, "session_pid", None) if client is not None else None
     owned = False
     if client is not None:
@@ -287,15 +354,80 @@ def _force_rescue() -> str:
             owned = False
     tail = ""
     if pid and owned:
+        identity: Any = getattr(client, "session_identity", None)
+        if identity is None:
+            identity = getattr(client, "_session_identity", None)
+        created_at: Optional[float] = None
+        executable = ""
+        identity_pid: Optional[int] = None
+        parsed = True
         try:
-            import subprocess
+            if isinstance(identity, tuple):
+                pair = cast(Any, identity)
+                if len(pair) >= 2:
+                    raw_created: Any = pair[0]
+                    raw_exec: Any = pair[1]
+                    created_at = (
+                        float(raw_created)
+                        if raw_created is not None else None)
+                    executable = str(raw_exec) if raw_exec else ""
+                elif len(pair) == 1:
+                    raw_created = pair[0]
+                    created_at = (
+                        float(raw_created)
+                        if raw_created is not None else None)
+            elif identity is not None:
+                obj: Any = identity
+                raw_created = getattr(obj, "created_at", None)
+                created_at = (
+                    float(raw_created)
+                    if raw_created is not None else None)
+                raw_exec = getattr(obj, "executable", "")
+                executable = str(raw_exec) if raw_exec else ""
+                raw_pid = getattr(obj, "pid", None)
+                if raw_pid is not None:
+                    identity_pid = int(raw_pid)
+        except (TypeError, ValueError, OverflowError):
+            parsed = False
+            created_at = None
+            executable = ""
+        # Одного пути исполняемого файла недостаточно: после
+        # переиспользования PID тот же путь совпал бы у чужого процесса.
+        proven = (
+            parsed
+            and created_at is not None
+            and math.isfinite(created_at)
+            and bool(executable)
+        )
+        if identity_pid is not None:
+            try:
+                if int(identity_pid) != int(pid):
+                    proven = False
+            except (TypeError, ValueError):
+                proven = False
+        if not proven:
+            tail = (f" Процесс PID {pid} не снят: идентичность процесса "
+                    "не подтверждена, чужой процесс не трогается.")
+        else:
+            try:
+                from simintech_api.utils import processes as _processes
 
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=10)
-            tail = f" Процесс PID {pid} снят."
-        except Exception as exc:                               # noqa: BLE001
-            tail = (f" Процесс PID {pid} снять не удалось "
-                    f"({type(exc).__name__}: {exc}); снимите его вручную.")
+                confirmed = bool(_processes.terminate_owned_process(
+                    int(pid), created_at, str(executable),
+                    timeout_s=5.0, exit_code=1))
+            except Exception as exc:                           # noqa: BLE001
+                confirmed = False
+                tail = (f" Процесс PID {pid} снять не удалось "
+                        f"({type(exc).__name__}: {exc}); проверьте "
+                        "идентичность и снимите его вручную.")
+            else:
+                if confirmed:
+                    tail = f" Процесс PID {pid} снят."
+                else:
+                    tail = (f" Процесс PID {pid} не снят: текущая "
+                            "идентичность процесса не совпала с "
+                            "зафиксированной (PID мог быть переиспользован); "
+                            "чужой процесс не тронут.")
     elif pid:
         tail = (f" Процесс PID {pid} не снят: владение не подтверждено, "
                 f"чужой процесс не трогается.")
@@ -303,12 +435,35 @@ def _force_rescue() -> str:
     # только из него, поэтому спасательный путь состояние сбрасывает, а
     # замок не трогает и честно называет это в ответе.
     _session.reset_session(release_lock=False)
+    if (stuck_future is not None and not stuck_future.done()
+            and client is not None):
+        # Освободить аренду может только COM-поток-владелец. Когда зависший
+        # future всё же завершится (например, после снятия своего процесса),
+        # callback выполнится в этом потоке и выполнит shutdown клиента.
+        def _cleanup_after_stuck(
+                _future: Any, _client: Any = client) -> None:
+            try:
+                shutdown = getattr(_client, "shutdown", None)
+                if callable(shutdown):
+                    shutdown()
+                else:
+                    release = getattr(_client, "disconnect", None)
+                    if callable(release):
+                        release()
+            except Exception:                              # noqa: BLE001
+                pass
+
+        try:
+            stuck_future.add_done_callback(_cleanup_after_stuck)
+        except Exception:                                      # noqa: BLE001
+            pass
     _stuck_call = None
     lock_note = ""
     try:
         from . import com_mutex
 
-        if com_mutex.held_by_other_thread():
+        if (_session.profile_lock_held_by_other_thread()
+                or com_mutex.held_by_other_thread()):
             lock_note = (
                 " Замок COM-сессии остаётся за этим процессом: его держит "
                 "зависший COM-поток, и отпустить его из спасательного "
@@ -502,9 +657,12 @@ def _instrumented(fn: Callable[..., Any],
                       args=_log_args(fn, args, kwargs), error=str(exc)[:300])
             if timed:
                 message = strip_timing(str(exc))
-                raise ToolError(
-                    _append_timing(message, started_wall, elapsed_ms)
-                ) from exc
+                timed_message = _append_timing(
+                    message, started_wall, elapsed_ms)
+                if isinstance(exc, execution.PolicyRefusal):
+                    raise execution.PolicyRefusal(
+                        exc.info, message=timed_message) from exc
+                raise ToolError(timed_message) from exc
             raise
         elapsed_ms = int(round((time.monotonic() - started) * 1000))
         log_event("tool", tool=fn.__name__, ok=True,
@@ -571,6 +729,18 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
                                  preflight=preflight)
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        plan = execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.COM)
+        if plan.kind in (execution.RouteKind.PASSIVE,
+                         execution.RouteKind.FILE):
+            # Пассивный и файловый маршруты не входят в COM-пул и не требуют
+            # executor даже в режиме com: подключение не выполняется, а
+            # строгий режим не видит ни одного COM- или процесс-вызова.
+            result = _call_guarded(fn, args, kwargs)
+            if mutates_project:
+                result = _append_mutation_note(result)
+            return result
         refusal = _stuck_gate(fn.__name__, rescue=rescue)
         if refusal is None:
             refusal = _degraded_gate(rescue=rescue)
@@ -623,6 +793,9 @@ def plain_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
     этом общий: иначе MCP не выставил бы `isError`.
     """
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.FILE)
         return _call_guarded(fn, args, kwargs)
 
     wrapper = _instrumented(fn, invoke)
@@ -647,6 +820,9 @@ def workflow_tool(fn: Callable[..., Any] | None = None, *,
                                  timed=timed)
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        execution.enforce_tool_route(
+            fn.__name__, args, kwargs,
+            default_kind=execution.RouteKind.COM)
         result = _call_guarded(fn, args, kwargs)
         if mutates_project:
             result = _append_mutation_note(result)

@@ -26,7 +26,7 @@ from . import (  # noqa: F401
     tool_docs,  # pyright: ignore[reportUnusedImport]
     tools,  # pyright: ignore[reportUnusedImport]
 )
-from . import runtime
+from . import execution, runtime
 from .app import mcp
 
 
@@ -40,6 +40,9 @@ def main() -> None:
     владеющем потоке и завершается: иначе пул COM-потока удерживал бы
     процесс, а его мьютекс запирал бы следующий сервер.
     """
+    # Некорректный режим (неизвестный backend, плохой NO_COM, com+NO_COM)
+    # должен остановить запуск до транспорта и до любого COM-вызова.
+    execution.validate_configuration()
     stdio.isolate_stdout()
     try:
         mcp.run(transport="stdio")

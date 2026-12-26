@@ -380,3 +380,40 @@ def test_main_fails_on_dead_pin(tmp_path, capsys):
 
     assert main(pyproject, run=run) == 1
     assert "c" * 40 in capsys.readouterr().out
+
+
+def test_git_pins_includes_optional_dependencies_with_extras(tmp_path):
+    """Необязательная группа com проверяется наравне с базовой зависимостью."""
+    from check_pins import CheckPinsError
+
+    sha = "a" * 40
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\n'
+        'name = "x"\n'
+        'dependencies = [\n'
+        f'  "simintech-api @ git+https://github.com/o/r@{sha}",\n'
+        ']\n'
+        '[project.optional-dependencies]\n'
+        'com = [\n'
+        f'  "simintech-api[com] @ git+https://github.com/o/r@{sha}",\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    assert git_pins(pyproject) == [
+        ("simintech-api", "https://github.com/o/r", sha),
+        ("simintech-api[com]", "https://github.com/o/r", sha),
+    ]
+
+    pyproject.write_text(
+        '[project]\n'
+        'name = "x"\n'
+        'dependencies = []\n'
+        '[project.optional-dependencies]\n'
+        'com = [\n'
+        '  "simintech-api[com] @ git+https://github.com/o/r@main",\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(CheckPinsError):
+        git_pins(pyproject)

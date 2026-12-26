@@ -42,6 +42,21 @@ jobs:
         # то же даёт `extraPaths` (соседний чекаут), в CI — установка из пина.
         run: npx --yes "pyright@1.1.414" --pythonpath "$(python -c 'import sys; print(sys.executable)')"
 
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Пины зависимостей
+        run: python scripts/check_pins.py
+
+      - name: Установка
+        run: pip install -e ".[test]"
+
       - name: Тесты
         run: pytest tests/unit -q
 

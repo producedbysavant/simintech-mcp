@@ -388,6 +388,152 @@ def test_rescue_keeps_lock_held_by_stuck_thread(monkeypatch):
     assert "файл владельца называет PID" in text
 
 
+def test_rescue_fails_closed_on_reused_pid(monkeypatch):
+    from types import SimpleNamespace
+
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = SimpleNamespace(
+            pid=4242, created_at=10.0, executable="C:\\SimInTech\\mmain.exe")
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda pid, created_at, executable, **kwargs: (
+            calls.append((pid, created_at, executable, kwargs)) or False))
+    reset_calls = []
+    monkeypatch.setattr(
+        session, "reset_session",
+        lambda **kwargs: reset_calls.append(kwargs))
+
+    text = runtime._force_rescue()
+
+    assert calls and calls[0][0] == 4242
+    assert calls[0][1] == 10.0
+    assert calls[0][2] == "C:\\SimInTech\\mmain.exe"
+    assert "Процесс PID 4242 снят." not in text
+    assert "не снят" in text
+    assert "переиспользован" in text
+    assert reset_calls == [{"release_lock": False}]
+
+
+def test_rescue_path_only_identity_does_not_terminate(monkeypatch):
+    from types import SimpleNamespace
+
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = SimpleNamespace(
+            pid=4242, created_at=None,
+            executable="C:\\SimInTech\\mmain.exe")
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: calls.append(args) or True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert calls == []
+    assert "идентичность процесса не подтверждена" in text
+    assert "чужой процесс не трогается" in text
+
+
+def test_rescue_malformed_identity_does_not_terminate(monkeypatch):
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = ("not-a-number", "C:\\SimInTech\\mmain.exe")
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: calls.append(args) or True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert calls == []
+    assert "идентичность процесса не подтверждена" in text
+
+
+def test_rescue_releases_stuck_client_when_future_finishes(monkeypatch):
+    from types import SimpleNamespace
+
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    cleaned = []
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = SimpleNamespace(
+            pid=4242, created_at=10.0,
+            executable="C:\\SimInTech\\mmain.exe")
+
+        def shutdown(self):
+            cleaned.append("shutdown")
+
+    future = Future()
+    monkeypatch.setattr(
+        runtime, "_stuck_call",
+        runtime._StuckCall(tool="tool", at=0.0, future=future))
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert "Процесс PID 4242 снят." in text
+    assert cleaned == []
+    future.set_result(None)
+    assert cleaned == ["shutdown"]
+
+
+def test_rescue_without_process_identity_does_not_terminate(monkeypatch):
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = None
+
+    calls = []
+    monkeypatch.setattr(runtime, "_stuck_call", object())
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: calls.append(args) or True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert calls == []
+    assert "идентичность процесса не подтверждена" in text
+    assert "чужой процесс не трогается" in text
+
+
 def test_rescue_tool_runs_normally_without_stuck_call(monkeypatch):
     """Без зависания спасательный инструмент идёт обычным путём.
 
@@ -507,6 +653,10 @@ def test_shutdown_server_releases_on_com_thread_and_exits(monkeypatch):
     calls = []
     released = []
 
+    class FakeClient:
+        def shutdown(self):
+            calls.append("client_shutdown")
+
     class FakeExecutor:
         def submit(self, fn):
             fn()
@@ -520,12 +670,15 @@ def test_shutdown_server_releases_on_com_thread_and_exits(monkeypatch):
     monkeypatch.setattr(runtime, "_COM_EXECUTOR", FakeExecutor())
     monkeypatch.setattr(runtime, "_exit_process",
                         lambda code: calls.append(("exit", code)))
-    monkeypatch.setattr(session, "clear_client",
-                        lambda: released.append(True))
+    monkeypatch.setattr(session, "current_client", lambda: FakeClient())
+    monkeypatch.setattr(
+        session, "clear_client",
+        lambda *, release_lock=True: released.append(release_lock))
 
     runtime.shutdown_server()
 
-    assert released == [True]
+    assert released == [False]
+    assert "client_shutdown" in calls
     assert ("shutdown", False, True) in calls
     assert ("exit", 0) in calls
 
@@ -548,6 +701,7 @@ def test_shutdown_server_exits_when_release_hangs(monkeypatch):
     monkeypatch.setattr(runtime, "_COM_EXECUTOR", executor)
     monkeypatch.setattr(runtime, "SHUTDOWN_TIMEOUT", 0.01)
     monkeypatch.setattr(runtime, "_exit_process", exits.append)
+    monkeypatch.setattr(session, "current_client", lambda: object())
 
     runtime.shutdown_server()
 
@@ -557,10 +711,19 @@ def test_shutdown_server_exits_when_release_hangs(monkeypatch):
 
 def test_release_session_on_com_thread_clears_client(monkeypatch):
     released = []
-    monkeypatch.setattr(session, "clear_client",
-                        lambda: released.append(True))
+    calls = []
+
+    class FakeClient:
+        def shutdown(self):
+            calls.append("shutdown")
+
+    monkeypatch.setattr(session, "current_client", lambda: FakeClient())
+    monkeypatch.setattr(
+        session, "clear_client",
+        lambda *, release_lock=True: released.append(release_lock))
     runtime._release_session_on_com_thread()
-    assert released == [True]
+    assert calls == ["shutdown"]
+    assert released == [False]
 
 
 def test_main_shuts_down_after_transport(monkeypatch):

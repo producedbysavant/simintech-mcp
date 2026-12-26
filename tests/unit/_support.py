@@ -709,7 +709,8 @@ def _visible_prt(visible: int = 1) -> bytes:
     import zlib
     head = bytearray(b"\x87\x00\x00\x00\x00\x00\x01\x01\x00" + b"\x00" * 8)
     head[8] = visible
-    return zlib.compress(bytes(head), 9)
+    return zlib.compress(
+        bytes(head) + b"<Header><project><page/></project></Header>", 9)
 
 
 class _SavableProject:

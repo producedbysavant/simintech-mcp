@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional, Tuple
+import threading
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastmcp.exceptions import ToolError
 from simintech_api import (
@@ -32,6 +33,7 @@ from simintech_api import (
 )
 
 from . import com_mutex
+from .execution import require_com
 
 
 # ─── Состояние сессии ─────────────────────────────────────────────
@@ -217,22 +219,119 @@ def current_client() -> Optional[COMClient]:
     return _client
 
 
-def clear_client() -> None:
+def _release_client_lease(client: Any) -> None:
+    """Отдать аренду профиля библиотеке для решения об освобождении.
+
+    Единый владелец аренды - `COMClient` (Task 6); MCP больше не держит
+    параллельный `com_mutex`. `disconnect()` библиотеки снимает аренду,
+    только если процесс подтверждённо завершён или владение EXTERNAL, и
+    оставляет её с диагностикой при живом UNKNOWN-процессе. Сбой сброса
+    не должен мешать забыть мёртвый клиент.
+    """
+    if client is None:
+        return
+    disconnect = getattr(client, "disconnect", None)
+    if not callable(disconnect):
+        return
+    try:
+        disconnect()
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def _shutdown_dead_client(client: Any) -> None:
+    """Управляемо завершить свою сессию при сбросе мёртвого COM-прокси.
+
+    `COMClient.disconnect()` по правилам Task 6 намеренно оставляет аренду
+    профиля у живого OWNED-процесса: отпустить её может только тот же
+    клиент через `shutdown()`, а забытый клиент ничего не сможет снять и
+    следующий `connect()` получит `ProfileBusyError` на собственный PID.
+    Поэтому мёртвый сеанс закрывается `shutdown()` (проверка идентичности и
+    подтверждение выхода процесса); `disconnect()` остаётся для клиентов без
+    `shutdown` и как страховка штатного отпускания аренды.
+    """
+    if client is None:
+        return
+    shutdown = getattr(client, "shutdown", None)
+    if callable(shutdown):
+        try:
+            shutdown()
+        except Exception:                                      # noqa: BLE001
+            pass
+    _release_client_lease(client)
+
+
+def profile_lock_held() -> bool:
+    """Удерживает ли этот процесс замок профиля (пассивная проверка).
+
+    Учитывается и унаследованный `com_mutex`, и единая аренда библиотеки:
+    файл владельца с нашим PID означает, что аренда не отпущена. Чужой PID
+    замком этого процесса не считается.
+    """
+    try:
+        if com_mutex.is_held():
+            return True
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        from simintech_api.headless import read_owner_state
+
+        info: Dict[str, Any] = read_owner_state()
+        return info.get("holder_pid") == os.getpid()
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def profile_lock_held_by_other_thread() -> bool:
+    """Замок профиля этого процесса держит другой (зависший) поток."""
+    try:
+        if com_mutex.held_by_other_thread():
+            return True
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        from simintech_api.headless import read_owner_state
+
+        info: Dict[str, Any] = read_owner_state()
+        if info.get("holder_pid") != os.getpid():
+            return False
+        state_value: Any = info.get("state") or {}
+        state_map: Dict[str, Any] = (
+            cast(Dict[str, Any], state_value)
+            if isinstance(state_value, dict) else {})
+        thread_id: Any = state_map.get("thread_id")
+        return (
+            isinstance(thread_id, int)
+            and thread_id != threading.get_ident())
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def clear_client(*, release_lock: bool = True) -> None:
     """Забыть клиента сессии, не завершая его.
 
     `disconnect` вызывает это **до** `shutdown`: состояние сессии не должно
     зависеть от того, ответил ли COM, а завершение процесса — забота
     вызывающего (`client.shutdown()`), а не сброса состояния.
 
-    Замок COM-сессии отпускается здесь же: клиент забыт, и держать общий
-    замок дальше нельзя (иначе раннер ждал бы освобождения уже пустой
-    сессии). Живой случай 20.11.2026: `disconnect` шёл этим путём, а
-    `_drop_dead_session` не звался, и файл владельца оставался на диске.
+    При `release_lock=True` аренде профиля даётся шанс освободиться по
+    правилам библиотеки (`client.disconnect()`): живую OWNED-сессию это не
+    завершает, а подтверждённо завершённую отпускает. `disconnect` передаёт
+    `release_lock=False` и снимает процесс через `shutdown`, после чего
+    библиотека сама отпускает аренду только при подтверждённой очистке.
     """
     global _client
+    previous: Any = cast(Any, _client)
     _client = None
     bump_generation()
-    com_mutex.release()
+    if release_lock:
+        _release_client_lease(previous)
+        com_mutex.release()
+
+
+def release_com_lock() -> str:
+    """Отпустить унаследованный замок и вернуть исход `com_mutex.release`."""
+    return com_mutex.release()
 
 
 def _client_is_alive(client: COMClient) -> bool:
@@ -259,18 +358,20 @@ def _drop_dead_session(*, release_lock: bool = True) -> None:
     Линии уходят вместе с проектом (`set_project`) — смена проекта и сброс
     линий остаются одной операцией.
 
-    `release_lock=False` нужен спасательному пути: замок держит зависший
-    COM-поток, и отпустить его из потока вызывающего нельзя (Windows
-    отвечает `ERROR_NOT_OWNER`). Состояние сессии сбрасывается, а замок и
-    файл владельца остаются до завершения зависшего вызова или процесса.
+    `release_lock=True` передаёт аренду профиля библиотеке: мёртвый клиент
+    закрывается `shutdown()` (он завершает свой OWNED-процесс и отпускает
+    аренду только при подтверждённой очистке), а `disconnect()` остаётся
+    запасным путём для клиентов без `shutdown`. `release_lock=False` нужен
+    спасательному пути: замок держит зависший COM-поток, и из чужого
+    потока его не снимают.
     """
     global _client
+    previous: Any = cast(Any, _client)
     set_project(None)
     set_pack(None)
     _client = None
-    # Замок принадлежит сессии: мёртвый клиент отпускает его, иначе соседний
-    # клиент (раннер) ждал бы освобождения мёртвой сессии.
     if release_lock:
+        _shutdown_dead_client(previous)
         com_mutex.release()
 
 
@@ -298,19 +399,27 @@ def ensure_client() -> COMClient:
     переключают страницы, и работать в чужой сессии нельзя.
     """
     global _client
+    require_com("ensure_client", "создание COM-клиента запрещено политикой")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
     if _client is None:
-        # Замок берётся ДО CreateObject: профиль общий, и второй экземпляр
-        # рядом с чужим клиентом мешал бы обоим.
-        com_mutex.acquire()
+        # Профиль общий; единая аренда берётся в COMClient.connect()
+        # (ProfileLease библиотеки), без параллельного com_mutex MCP.
         try:
             candidate = COMClient(silent_mode=True).connect()
             _require_owned(candidate)
-        except Exception:
-            # Своей сессии не получилось: замок не нужен и не должен
-            # запирать соседей.
-            com_mutex.release()
+        except Exception as exc:
+            from simintech_api.headless import ProfileBusyError
+
+            if isinstance(exc, ProfileBusyError):
+                holder = (
+                    f" (PID держателя {exc.holder_pid})"
+                    if exc.holder_pid is not None else ""
+                )
+                raise ToolError(
+                    f"COM-сессия занята другим клиентом{holder}: {exc}. "
+                    f"Чужой процесс и его замок не тронуты."
+                ) from exc
             raise
         _client = candidate
     return _client
@@ -377,6 +486,7 @@ def ensure_project() -> Project:
     столько же, сколько проект. Отказ называет причину и рецепт, а не
     «Нет открытого проекта»: клиент иначе решил бы, что проект не создавали.
     """
+    require_com("ensure_project", "доступ к текущему проекту требует COM")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
         raise ToolError(
@@ -763,6 +873,7 @@ def ensure_pack() -> Pack:
     отказ называет это, а не только «пакета нет»: клиент иначе решил бы, что
     пакет не открывали.
     """
+    require_com("ensure_pack", "доступ к текущему пакету требует COM")
     if _client is not None and not _client_is_alive(_client):
         _drop_dead_session()
         raise ToolError(
