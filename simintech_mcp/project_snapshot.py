@@ -317,7 +317,13 @@ class ProjectSnapshot:
     @classmethod
     def from_project(cls, project: Any, *,
                      limits: Optional[Limits] = None) -> "ProjectSnapshot":
-        """Снять проект одним `SaveProjectXML` во временный `.xprt`."""
+        """Снять проект одним `SaveProjectXML` во временный `.xprt`.
+
+        Перед выгрузкой форма проекта показывается (`FormShow`): на скрытой
+        форме mmain.exe 2.26.9.29 может зависнуть или упасть с 0xc0000005 на
+        `SaveProjectXML`, оставив нулевой файл. Для фейков без `show_form`
+        шаг пропускается.
+        """
         saver = getattr(project, "save_xml", None)
         if not callable(saver):
             raise SnapshotError(
@@ -325,6 +331,7 @@ class ProjectSnapshot:
         root = Path(tempfile.mkdtemp(prefix="simintech-snapshot-"))
         path = root / "project.xprt"
         try:
+            session.show_form_for_snapshot(project)
             saver(str(path))
             if not path.is_file():
                 raise SnapshotError(

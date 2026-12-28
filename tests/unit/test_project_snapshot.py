@@ -392,6 +392,25 @@ def test_snapshot_from_project_refuses_missing_output():
     assert "выгрузка проекта не создана" in str(excinfo.value)
 
 
+def test_snapshot_from_project_shows_form_before_save_xml():
+    """Форма показывается до SaveProjectXML, иначе скрытый mmain зависает."""
+    calls = []
+
+    class Project(_XmlProject):
+        def show_form(self) -> None:
+            calls.append("show")
+
+        def save_xml(self, path: str) -> None:
+            calls.append("save")
+            super().save_xml(path)
+
+    snapshot = ProjectSnapshot.from_project(Project(SNAPSHOT_XPRT))
+    try:
+        assert calls == ["show", "save"]
+    finally:
+        snapshot.close()
+
+
 def test_file_snapshot_cache_is_keyed_by_stamp(tmp_path):
     target = tmp_path / "cached.xprt"
     target.write_text(SNAPSHOT_XPRT, encoding="utf-8")

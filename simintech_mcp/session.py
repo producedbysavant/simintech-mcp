@@ -501,6 +501,21 @@ def ensure_project() -> Project:
     return _project
 
 
+def show_form_for_snapshot(project: Optional[Any] = None) -> None:
+    """Показать форму проекта перед выгрузкой `.xprt` (`FormShow`).
+
+    `SaveProjectXML` из скрытой формы mmain.exe 2.26.9.29 может зависнуть
+    или упасть с 0xc0000005, оставляя нулевой файл снимка. Поэтому путь
+    снимков и контура (`ScriptBridge._dump_records`, `ProjectSnapshot`)
+    показывает форму до выгрузки, как это уже делают `save_project` и
+    снимок IR. Фейки без `show_form` пропускаются.
+    """
+    target = project if project is not None else ensure_project()
+    show = getattr(target, "show_form", None)
+    if callable(show):
+        show()
+
+
 def _file_stamp(path: Optional[str]) -> Optional[Tuple[int, int]]:
     """Отпечаток файла проекта: (время правки, размер); None - нет файла.
 
