@@ -156,8 +156,16 @@ _KIND_TEXT = {
 
 
 def bridge() -> ScriptBridge:
-    """Мост для текущего проекта — общая часть с соседними инструментами."""
-    return ScriptBridge(session.ensure_client(), session.ensure_project().id)
+    """Мост для текущего проекта — общая часть с соседними инструментами.
+
+    Форма проекта показывается до вызова моста: его `_prepare` снимает
+    `.xprt` через `SaveProjectXML`, который на скрытой форме mmain.exe может
+    зависнуть или упасть с 0xc0000005.
+    """
+    client = session.ensure_client()
+    project = session.ensure_project()
+    session.show_form_for_snapshot(project)
+    return ScriptBridge(client, project.id)
 
 
 def _rect_path() -> Path:

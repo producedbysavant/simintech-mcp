@@ -160,6 +160,33 @@ def test_acquire_twice_keeps_one_handle(mutex, monkeypatch):
         com_mutex.release()
 
 
+def test_acquire_from_foreign_thread_is_refused(mutex, monkeypatch):
+    """Чужой поток не получает молчаливый успех на уже взятом замке."""
+    import threading
+
+    k32 = _kernel(monkeypatch)
+    com_mutex.acquire()
+    errors: list[BaseException] = []
+
+    def foreign():
+        try:
+            com_mutex.acquire()
+        except BaseException as exc:                           # noqa: BLE001
+            errors.append(exc)
+
+    worker = threading.Thread(target=foreign)
+    worker.start()
+    worker.join()
+
+    try:
+        assert errors and isinstance(errors[0], ToolError)
+        assert "другим потоком" in str(errors[0])
+        assert len(k32.created) == 1
+        assert com_mutex._handle == 123
+    finally:
+        com_mutex.release()
+
+
 def test_non_windows_is_noop(monkeypatch):
     """Linux: замок не трогает kernel32."""
     monkeypatch.setattr(com_mutex, "_is_windows", lambda: False)

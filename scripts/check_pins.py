@@ -33,7 +33,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 #: Пин в строке зависимости: имя, git-URL и ревизия после последней `@`.
 PIN_RE = re.compile(
-    r"^(?P<name>[A-Za-z0-9._-]+)\s*@\s*git\+(?P<url>https://[^@\s]+)@(?P<rev>\S+)$"
+    r"^(?P<name>[A-Za-z0-9._-]+)(?:\[(?P<extras>[A-Za-z0-9._,-]+)\])?"
+    r"\s*@\s*git\+(?P<url>https://[^@\s]+)@(?P<rev>\S+)$"
 )
 
 #: Ревизия, которую нельзя передвинуть: полный SHA-1.
@@ -74,8 +75,16 @@ def git_pins(pyproject: Path) -> List[Tuple[str, str, str]]:
             разрешится в другой код без единой правки здесь.
     """
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = data.get("project", {})
+    specs: List[str] = list(project.get("dependencies", []))
+    optional = project.get("optional-dependencies", {})
+    if isinstance(optional, dict):
+        for group in sorted(optional):
+            entries = optional.get(group, [])
+            if isinstance(entries, list):
+                specs.extend(str(item) for item in entries)
     pins: List[Tuple[str, str, str]] = []
-    for spec in data.get("project", {}).get("dependencies", []):
+    for spec in specs:
         match = PIN_RE.match(spec.strip())
         if not match:
             continue
@@ -86,7 +95,10 @@ def git_pins(pyproject: Path) -> List[Tuple[str, str, str]]:
                 f"релизный тег `vX.Y.Z`. Ветку и произвольный тег можно "
                 f"передвинуть — закрепите коммит или выпуск."
             )
-        pins.append((match["name"], match["url"], rev))
+        display = match["name"]
+        if match["extras"]:
+            display = f"{display}[{match['extras']}]"
+        pins.append((display, match["url"], rev))
     return pins
 
 
@@ -136,7 +148,10 @@ def expected_shas(pyproject: Path) -> Dict[str, str]:
         candidate = line.rstrip(",").strip().strip('"\'')
         pin = PIN_RE.match(candidate)
         if pin and TAG_RE.match(pin["rev"]) and pending is not None:
-            expected[(pin["name"], pin["rev"])] = pending
+            display = pin["name"]
+            if pin["extras"]:
+                display = f"{display}[{pin['extras']}]"
+            expected[(display, pin["rev"])] = pending
         pending = None
     return expected
 

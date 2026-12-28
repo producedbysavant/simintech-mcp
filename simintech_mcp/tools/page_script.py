@@ -77,8 +77,16 @@ def fresh_name(base: str) -> str:
 
 
 def bridge() -> ScriptBridge:
-    """Мост для текущего проекта — общая часть всех инструментов модуля."""
-    return ScriptBridge(session.ensure_client(), session.ensure_project().id)
+    """Мост для текущего проекта — общая часть всех инструментов модуля.
+
+    Форма проекта показывается до любого вызова моста: внутренний
+    `_prepare` снимает `.xprt` через `SaveProjectXML`, который на скрытой
+    форме mmain.exe может зависнуть или упасть с 0xc0000005.
+    """
+    client = session.ensure_client()
+    project = session.ensure_project()
+    session.show_form_for_snapshot(project)
+    return ScriptBridge(client, project.id)
 
 
 def object_names() -> list[str]:

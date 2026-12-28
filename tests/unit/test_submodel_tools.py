@@ -214,6 +214,17 @@ async def test_inspect_file_requires_absolute_path(tmp_path):
     assert "абсолютный" in str(exc.value)
 
 
+@pytest.mark.anyio
+async def test_inspect_unknown_extension_refused_before_read(tmp_path):
+    """Неподдерживаемое расширение отвергается до чтения файла и COM."""
+    target = tmp_path / "sub.txt"
+    target.write_text("not a model", encoding="utf-8")
+    with pytest.raises(Exception) as exc:
+        await mcp.call_tool("inspect_submodel", {"path": str(target)})
+    text = str(exc.value)
+    assert "ожидается .prt, .xprt или .xml" in text
+
+
 def _external_with_file(tmp_path, monkeypatch):
     """Внешняя субмодель, чей файл существует в подставной поставке."""
     target = tmp_path / "bin" / "include_mvtu" / "ecd" / "ist" / "x.prt"
@@ -222,6 +233,48 @@ def _external_with_file(tmp_path, monkeypatch):
     monkeypatch.setenv("SIMINTECH_PATH", str(tmp_path))
     monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
     (tmp_path / "m.xprt").write_text(EXTERNAL, encoding="utf-8")
+
+
+EXTERNAL_XPRT = EXTERNAL.replace("x.prt", "x.xprt")
+
+
+@pytest.mark.anyio
+async def test_external_xprt_submodel_reads_without_com_and_routes_file(
+        monkeypatch, tmp_path):
+    from simintech_mcp import route_manifest as rm
+    from simintech_mcp import session
+
+    library = tmp_path / "bin" / "include_mvtu" / "ecd" / "ist" / "x.xprt"
+    library.parent.mkdir(parents=True)
+    library.write_text(INNER_PAGE, encoding="utf-8")
+    monkeypatch.setenv("SIMINTECH_PATH", str(tmp_path))
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+    (tmp_path / "m.xprt").write_text(EXTERNAL_XPRT, encoding="utf-8")
+
+    def forbidden_com():
+        raise AssertionError("COM не должен вызываться для .xprt")
+
+    monkeypatch.setattr(session, "ensure_client", forbidden_com)
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "opened_from", lambda: None)
+    loaded = json.loads(_text(await mcp.call_tool(
+        "load_model", {"path": "m.xprt"})))
+    variant = rm.resolve_variant(
+        "inspect_submodel",
+        kwargs={"model_ref": loaded["model_ref"], "address": "main::U"})
+    assert variant is not None
+    assert variant.id == "inspect_submodel:file_xprt"
+    assert variant.backend == "file_only"
+    assert variant.status == "verified"
+
+    via_ref = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel",
+        {"model_ref": loaded["model_ref"], "address": "main::U"})))
+    via_path = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel", {"path": str(library)})))
+    assert via_ref["source"] == "library"
+    assert via_ref["objects"] == via_path["objects"]
+    assert via_ref["wires"] == via_path["wires"]
 
 
 @pytest.mark.anyio

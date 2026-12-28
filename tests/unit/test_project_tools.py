@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from fastmcp.exceptions import ToolError
 from simintech_api import ComCallError, ProjectError
 
 from simintech_mcp.server import mcp
@@ -524,6 +523,41 @@ async def test_save_project_defaults_to_xml(monkeypatch, tmp_path):
     assert target.read_bytes() == _visible_xprt(), \
         "целевой файл не получил запись"
     assert not os.path.exists(_temp_of(target)), "временный хвост остался"
+
+
+@pytest.mark.anyio
+async def test_save_project_xml_visible_false_still_shows_form(
+        monkeypatch, tmp_path):
+    """XML-ветка требует FormShow даже при visible=False.
+
+    SaveProjectXML на скрытой форме mmain.exe зависает или падает; поэтому
+    для `.xprt` форма показывается всегда, а ответ честно называет это.
+    """
+    target = tmp_path / "m.xprt"
+    project = _install_savable(monkeypatch)
+
+    text = _text(await mcp.call_tool(
+        "save_project", {"path": str(target), "visible": False}))
+
+    assert project.calls == [("show_form", None), ("xml", _temp_of(target))]
+    assert "форма проекта показана принудительно" in text
+    assert target.exists()
+
+
+@pytest.mark.anyio
+async def test_save_project_binary_visible_false_skips_form(
+        monkeypatch, tmp_path):
+    """Бинарная headless-запись остаётся без FormShow."""
+    target = tmp_path / "m.prt"
+    project = _install_savable(monkeypatch)
+
+    text = _text(await mcp.call_tool(
+        "save_project", {"path": str(target), "binary": True,
+                         "visible": False}))
+
+    assert project.calls == [("binary", _temp_of(target))]
+    assert "Headless-сохранение" in text
+    assert target.exists()
 
 
 @pytest.mark.anyio
@@ -1151,38 +1185,63 @@ async def test_save_project_refuses_identical_rewrite_on_coarse_fs(
     assert not target.exists(), "отказ не имеет права заменять целевой"
 
 
-def test_status_refuses_when_com_unavailable(monkeypatch):
-    """`status` отказывает, если подключиться не удалось.
-
-    Текстом это выглядело бы успехом для клиента, доверяющего `isError`.
-    """
+def test_status_is_passive_without_session(monkeypatch):
+    """`status` пассивен: не создаёт клиента и не подключается к COM."""
 
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(session, "_client", None)
+    monkeypatch.setattr(session, "_project", None)
 
     def unavailable():
-        raise RuntimeError("COM не зарегистрирован")
+        raise AssertionError("status не должен вызывать ensure_client")
 
     monkeypatch.setattr(session, "ensure_client", unavailable)
 
-    with pytest.raises(ToolError, match="недоступен"):
-        project_tools.status()
+    text = project_tools.status()
+
+    assert "Активной сессии нет" in text
+    assert "Режим исполнения" in text
 
 
 def test_status_names_ownership(monkeypatch):
-    """`status` называет владение сессией: подключение только к своему.
-
-    Гейт владения пропускает лишь OWNED-процессы (`session._require_owned`),
-    и `status` это подтверждает явно — клиенту видно, что сервер работает со
-    своим экземпляром, а не с чужим.
-    """
+    """`status` называет владение уже открытой сессии без COM-опроса."""
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(session, "ensure_client", lambda: _OwnedClientStub())
+    monkeypatch.setattr(session, "_client", _OwnedClientStub())
+
+    def unavailable():
+        raise AssertionError("status не должен вызывать ensure_client")
+
+    monkeypatch.setattr(session, "ensure_client", unavailable)
 
     text = project_tools.status()
 
     assert "PID=4242" in text
     assert "ownership=owned" in text
+    assert "пассивно" in text
+
+
+def test_status_reports_foreign_profile_lock(monkeypatch):
+    """status видит замок профиля, даже когда своей сессии нет."""
+    from simintech_mcp import profile_diag
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(session, "_client", None)
+    monkeypatch.setattr(session, "_project", None)
+    monkeypatch.setattr(profile_diag, "lock_diagnostics", lambda: {
+        "mutex_held": True, "stale_files": False, "owner_pid": 4242,
+        "owner_kind": "com", "owner_opid": "", "acquired_at": 1.0,
+        "cleanup_status": "active", "cleanup_error": None,
+        "owner_alive": True, "owner_file_exists": True,
+        "state_file_exists": True, "holder": "foreign",
+    })
+
+    text = project_tools.status()
+
+    assert "Активной сессии нет" in text
+    assert "Замок профиля: занят другим живым процессом" in text
+    assert "PID=4242" in text
+    assert "cleanup_status=active" in text
 
 
 # ─── Фатальный CloseProject при переключении ─────────────────────

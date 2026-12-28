@@ -219,3 +219,77 @@ def test_contour_core_lives_in_page_script():
     assert not offenders, (
         "мост зовётся мимо контурного ядра `page_script.run_contour` — "
         f"копия рецепта вернулась в: {offenders}")
+
+
+#: Headless-ядро библиотеки (Task 3-6), на которое переведен CLI-адаптер MCP.
+HEADLESS_REQUIRED = [
+    ("simintech_api.headless", "HeadlessExecutor"),
+    ("simintech_api.headless", "HeadlessConfig"),
+    ("simintech_api.headless", "RunMacroRequest"),
+    ("simintech_api.headless", "ConvertProjectRequest"),
+    ("simintech_api.headless", "OperationResult"),
+    ("simintech_api.headless", "OperationWorkspace"),
+    ("simintech_api.headless", "ProfileLease"),
+    ("simintech_api.headless", "WorkspacePolicy"),
+    ("simintech_api.headless", "verify_result_file"),
+    ("simintech_api.headless", "verify_macro_marker"),
+    ("simintech_api.headless", "publish_file"),
+    ("simintech_api.headless", "stage_project_copy"),
+    ("simintech_api.headless", "ProfileBusyError"),
+    ("simintech_api.headless", "OwnershipUnknownError"),
+    ("simintech_api.headless", "ReconciliationRequiredError"),
+]
+
+
+@pytest.mark.parametrize("module_name,attr", HEADLESS_REQUIRED)
+def test_headless_symbol_exists(module_name, attr):
+    module = importlib.import_module(module_name)
+    assert hasattr(module, attr), f"{module_name}.{attr} отсутствует"
+
+
+def test_pyproject_com_extra_uses_same_pin_without_duplicating_comtypes():
+    import tomllib
+    from pathlib import Path
+
+    from check_pins import git_pins
+
+    root = Path(__file__).resolve().parents[2]
+    pyproject = root / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    base = [item for item in deps if item.startswith("simintech-api @")]
+    assert len(base) == 1
+    assert all("comtypes" not in item for item in deps)
+    optional = data["project"]["optional-dependencies"]
+    assert "com" in optional
+    com = optional["com"]
+    assert len(com) == 1
+    assert com[0].startswith("simintech-api[com] @")
+    assert "comtypes" not in com[0], (
+        "группа com должна брать comtypes из simintech-api[com], "
+        "а не дублировать зависимость")
+    base_rev = base[0].rsplit("@", 1)[1]
+    com_rev = com[0].rsplit("@", 1)[1]
+    assert base_rev == com_rev
+    pins = git_pins(pyproject)
+    assert pins[0][0] == "simintech-api" and pins[0][2] == base_rev
+    assert any(name == "simintech-api[com]" and rev == base_rev
+               for name, _url, rev in pins)
+
+
+def test_missing_comtypes_names_install_extra(monkeypatch):
+    import sys
+
+    import pytest
+    from simintech_api import COMClient, ComConnectionError
+
+    if sys.platform != "win32":
+        pytest.skip("проверка сообщения comtypes только на Windows")
+    monkeypatch.setitem(sys.modules, "comtypes", None)
+    monkeypatch.delitem(sys.modules, "comtypes.client", raising=False)
+    client = COMClient(silent_mode=True)
+    with pytest.raises(ComConnectionError) as excinfo:
+        client.connect()
+    text = str(excinfo.value)
+    assert "comtypes" in text
+    assert "simintech-api[com]" in text

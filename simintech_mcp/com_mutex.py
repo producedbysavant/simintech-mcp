@@ -67,10 +67,22 @@ def _kernel32() -> Any:
 def acquire(timeout_ms: int = 0) -> None:
     """Взять замок COM-сессии; занято - отказ с PID держателя.
 
-    Повторный вызов в том же процессе ничего не делает: замок уже наш.
+    При уже установленном дескрипторе повторный вызов из того же потока
+    идемпотентен. Вызов из другого потока - явный отказ: Windows привязывает
+    владение мьютексом к потоку, и молчаливое «успех» отдало бы чужому
+    потоку замок, которым он не владеет.
     """
     global _handle, _owner_thread
-    if not _is_windows() or _handle is not None:
+    if _handle is not None:
+        if _owner_thread == threading.get_ident():
+            return
+        raise ToolError(
+            f"COM-замок «{MUTEX_NAME}» уже удерживается другим потоком "
+            f"этого процесса: повторный захват из чужого потока запрещён. "
+            f"Windows отпускает и проверяет владение мьютексом только по "
+            f"потоку-владельцу; дождитесь завершения того потока или "
+            f"вызовите release() из него.")
+    if not _is_windows():
         return
     k32 = _kernel32()
     handle = k32.CreateMutexW(None, False, MUTEX_NAME)
@@ -134,6 +146,11 @@ def release() -> str:
     _owner_thread = None
     _remove_owner_file()
     return "released"
+
+
+def is_held() -> bool:
+    """Удерживает ли этот процесс дескриптор замка (пассивно)."""
+    return _handle is not None
 
 
 def held_by_other_thread() -> bool:

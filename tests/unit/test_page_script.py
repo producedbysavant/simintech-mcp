@@ -78,6 +78,27 @@ def _install(monkeypatch, tmp_path: Path, bridge, project=None) -> None:
     monkeypatch.setattr(page_script, "ScriptBridge", bridge)
 
 
+def test_bridge_shows_form_before_creating_script_bridge(monkeypatch):
+    """Перед снимком `.xprt` форма проекта показывается до создания моста."""
+    calls = []
+
+    class Project(_FakeProject):
+        def show_form(self) -> None:
+            calls.append("show")
+
+    class Bridge:
+        def __init__(self, client, project_id: int):
+            calls.append(("bridge", project_id))
+
+    monkeypatch.setattr(session, "ensure_client", lambda: _FakeClient())
+    monkeypatch.setattr(session, "ensure_project", lambda: Project())
+    monkeypatch.setattr(page_script, "ScriptBridge", Bridge)
+
+    page_script.bridge()
+
+    assert calls == ["show", ("bridge", 7)]
+
+
 # ─── Отчёт об изменениях ─────────────────────────────────────────────────────
 
 

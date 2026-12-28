@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pytest
 from fastmcp.exceptions import ToolError
 from simintech_api import ComCallError, ComConnectionError, SessionOwnership
@@ -290,6 +291,32 @@ async def test_disconnect_warns_when_process_stays_alive(monkeypatch):
 
     assert "всё ещё жив" in text
     assert "PID 777) завершён" not in text
+
+
+@pytest.mark.anyio
+async def test_disconnect_shutdown_false_without_pid_keeps_lock(monkeypatch):
+    """False при неизвестном PID - тоже недоказанная очистка (fail-closed).
+
+    Раньше ветка `else` считала отсутствие PID подтверждением очистки,
+    сообщала «Сессия завершена» и отпускала legacy-замок, пока библиотечная
+    аренда профиля оставалась удержанной.
+    """
+    client = _OwnedClientStub(pid=None, shutdown_result=False)
+    monkeypatch.setattr(session, "_project", None)
+    monkeypatch.setattr(session, "_pack", None)
+    monkeypatch.setattr(session, "_client", client)
+    released = []
+    monkeypatch.setattr(
+        session, "release_com_lock",
+        lambda: released.append("release") or "released")
+
+    text = _text(await mcp.call_tool("disconnect", {}))
+
+    assert client.shutdown_called
+    assert released == []
+    assert "Замок COM-сессии оставлен" in text
+    assert "Сессия завершена" not in text
+    assert "очистка не подтверждена" in text.lower()
 
 
 @pytest.mark.anyio
@@ -744,3 +771,239 @@ def test_replace_project_same_id_forgets_file_stamp(tmp_path):
             "совпавший id выдан за перечитывание файла"
     finally:
         restore()
+
+
+# ─── Единая аренда профиля библиотеки (Task 8) ───────────────────
+
+
+class _SharedLease:
+    """Общее состояние профиля для подменного COMClient."""
+
+    def __init__(self) -> None:
+        self.held = False
+        self.busy_errors = 0
+
+
+def _lease_client_factory(monkeypatch, state: _SharedLease, *,
+                          owned=True):
+    from simintech_api.headless import ProfileBusyError
+
+    made = []
+
+    class _LeaseClient(_FreshClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(ownership=None)
+            self.lease_state = state
+            self.disconnect_calls = 0
+
+        def connect(self):
+            if self.lease_state.held:
+                self.lease_state.busy_errors += 1
+                raise ProfileBusyError(holder_pid=777)
+            self.lease_state.held = True
+            return self
+
+        def disconnect(self):
+            self.disconnect_calls += 1
+            self.disconnected = True
+            self.lease_state.held = False
+
+    def factory(silent_mode=True):
+        client = _LeaseClient()
+        made.append(client)
+        return client
+
+    monkeypatch.setattr(session, "COMClient", factory)
+    return made
+
+
+def test_ensure_client_does_not_take_extra_com_mutex(monkeypatch):
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append("acquire")
+        raise AssertionError("лишний com_mutex.acquire")
+
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    monkeypatch.setattr(session.com_mutex, "acquire", boom)
+    made = _lease_client_factory(monkeypatch, state)
+
+    client = session.ensure_client()
+
+    assert calls == []
+    assert made == [client]
+    assert state.held is True, "единую аренду держит библиотечный клиент"
+
+
+def test_drop_dead_session_releases_library_lease_for_reconnect(monkeypatch):
+    """Сброс мёртвого клиента отпускает аренду и не запирает профиль.
+
+    Прежняя ошибка: `_drop_dead_session`/`reset_session` забывали клиента,
+    не вызывая `disconnect()`, и library lease оставался удержанным до
+    выхода процесса; следующий connect получал ProfileBusyError.
+    """
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+
+    first = session.ensure_client()
+    assert state.held is True
+
+    def dead_disconnect(self):
+        self.disconnect_calls += 1
+        state.held = False
+
+    first.disconnect = dead_disconnect.__get__(first)
+    first.get_process_id = lambda: (_ for _ in ()).throw(
+        ComConnectionError("COM-сервер не отвечает"))
+
+    second = session.ensure_client()
+
+    assert second is not first
+    assert first.disconnect_calls == 1
+    assert state.held is True, "аренда снова у нового клиента"
+    assert state.busy_errors == 0
+    assert made == [first, second]
+
+
+def test_drop_dead_session_shuts_down_task6_lease_client(monkeypatch):
+    """Мёртвый прокси с живым OWNED-процессом закрывается через `shutdown`.
+
+    `disconnect()` библиотеки намеренно не отпускает аренду, пока жив
+    собственный процесс; забытый клиент не смог бы его завершить, и новый
+    `connect()` получил бы `ProfileBusyError` на свой же PID.
+    """
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+    first = session.ensure_client()
+    events = {"shutdown": 0, "disconnect": 0}
+    first.process_alive = True
+
+    def disconnect_task6(self):
+        self.disconnect_calls += 1
+        events["disconnect"] += 1
+        if self.process_alive:
+            return
+        state.held = False
+
+    def shutdown_task6(self):
+        events["shutdown"] += 1
+        self.shutdown_called = True
+        self.process_alive = False
+        state.held = False
+        return True
+
+    first.disconnect = disconnect_task6.__get__(first)
+    first.shutdown = shutdown_task6.__get__(first)
+    first.get_process_id = lambda: (_ for _ in ()).throw(
+        ComConnectionError("COM-сервер не отвечает"))
+
+    second = session.ensure_client()
+
+    assert events["shutdown"] == 1
+    assert second is not first
+    assert state.held is True, "аренда снова у нового клиента"
+    assert state.busy_errors == 0
+    assert made == [first, second]
+
+
+def test_drop_dead_session_keeps_lease_when_shutdown_unconfirmed(
+        monkeypatch):
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+    first = session.ensure_client()
+    first.process_alive = True
+
+    def disconnect_task6(self):
+        self.disconnect_calls += 1
+        if self.process_alive:
+            return
+        state.held = False
+
+    def shutdown_task6(self):
+        self.shutdown_called = True
+        return False
+
+    first.disconnect = disconnect_task6.__get__(first)
+    first.shutdown = shutdown_task6.__get__(first)
+    first.get_process_id = lambda: (_ for _ in ()).throw(
+        ComConnectionError("COM-сервер не отвечает"))
+
+    with pytest.raises(ToolError) as excinfo:
+        session.ensure_client()
+
+    assert "занята" in str(excinfo.value)
+    assert state.held is True
+    assert state.busy_errors == 1
+    assert made[0] is first
+    assert session.current_client() is None
+
+
+def test_clear_client_and_reset_session_release_lease_rules(monkeypatch):
+    state = _SharedLease()
+    monkeypatch.setattr(session, "_client", None)
+    made = _lease_client_factory(monkeypatch, state)
+    client = session.ensure_client()
+
+    session.clear_client(release_lock=False)
+    assert client.disconnect_calls == 0, "disconnect сам снимет процесс"
+    assert state.held is True
+
+    # Возвращаем клиента как живой; сброс с release_lock=True отпускает аренду.
+    monkeypatch.setattr(session, "_client", client)
+    session._drop_dead_session(release_lock=True)
+    assert client.disconnect_calls == 1
+    assert state.held is False
+
+    # reset_session с release_lock=False не трогает чужой/зависший поток.
+    other = made[-1]
+    monkeypatch.setattr(session, "_client", other)
+    other.disconnect_calls = 0
+    session.reset_session(release_lock=False)
+    assert other.disconnect_calls == 0
+
+
+def test_profile_lock_held_reads_library_owner_state(monkeypatch):
+    import simintech_api.headless as headless
+
+    monkeypatch.setattr(session.com_mutex, "is_held", lambda: False)
+    monkeypatch.setattr(
+        headless, "read_owner_state",
+        lambda *a, **k: {"holder_pid": os.getpid()})
+    assert session.profile_lock_held() is True
+
+    monkeypatch.setattr(
+        headless, "read_owner_state",
+        lambda *a, **k: {"holder_pid": os.getpid() + 1})
+    assert session.profile_lock_held() is False
+
+    monkeypatch.setattr(headless, "read_owner_state",
+                        lambda *a, **k: {"holder_pid": None})
+    assert session.profile_lock_held() is False
+
+
+def test_profile_lock_held_by_other_thread_from_state(monkeypatch):
+    import threading
+
+    import simintech_api.headless as headless
+
+    monkeypatch.setattr(session.com_mutex, "held_by_other_thread",
+                        lambda: False)
+    monkeypatch.setattr(
+        headless, "read_owner_state",
+        lambda *a, **k: {
+            "holder_pid": os.getpid(),
+            "state": {"thread_id": threading.get_ident() + 1},
+        })
+    assert session.profile_lock_held_by_other_thread() is True
+
+    monkeypatch.setattr(
+        headless, "read_owner_state",
+        lambda *a, **k: {
+            "holder_pid": os.getpid(),
+            "state": {"thread_id": threading.get_ident()},
+        })
+    assert session.profile_lock_held_by_other_thread() is False
