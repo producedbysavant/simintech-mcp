@@ -157,6 +157,7 @@ claude mcp add simintech -- simintech-mcp
 | Пакет проектов | `create_pack`, `open_pack`, `close_pack`, `list_pack_projects`, `select_pack_project`, `pack_run`, `pack_step`, `pack_stop` |
 | Настройки проекта | `get_project_config`, `set_project_config` |
 | Блоки и связи | `add_block`, `remove_block`, `rename_block`, `rename_blocks`, `connect`, `connect_branch`, `connect_ports`, `disconnect_wire`, `list_blocks`, `list_wires` |
+| Си-блоки | `add_block_property`, `c_block_ports`, `c_block_embed`, `c_block_build`, `c_block_generate` |
 | Параметры | `get_block_params`, `set_block_param`, `insert_signals`, `remove_signals`, `set_block_size`, `fit_port_blocks`, `fit_value_labels` |
 | Расчёт | `run`, `step`, `stop`, `get_time` |
 | Сигналы | `list_signals`, `get_signal`, `set_signal`, `export_signal_db` |
@@ -165,15 +166,15 @@ claude mcp add simintech -- simintech-mcp
 | Model IR | `load_model`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `inspect_submodel` |
 | SystemSpec | `build_and_verify` |
 | Языковой слой | `get_page_script`, `set_page_script`, `get_block_script`, `set_block_script`, `run_page_script`, `inject_submodel_script` |
-| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack` |
+| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack`, `c_block_build`, `c_block_generate` |
 | Layout | `layout_place`, `fit_view`, `audit_routing`, `check_model_layout`, `set_block_center` |
 | Снимок схемы | `save_screenshot` (кадр подгоняется сам; `fit=False` — текущий вид) |
 | Справка | `help_text`, `search_language_functions`, `get_language_function` |
 | Композиты | `doctor`, `build_model`, `build_and_verify`, `inspect_model`, `simulate`, `format_model` |
 
-Всего инструментов: 77. Видимое ядро в `tools/list`; полный каталог в
+Всего инструментов: 82. Видимое ядро в `tools/list`; полный каталог в
 `simintech://tools` и через `search_tools`; `SIMINTECH_MCP_DISCOVERY=all`
-возвращает все 77.
+возвращает все 82.
 
 `record_experiment` прикрепляет запись `experiment-record/1` к снимку по
 полным `structure_hash` и `content_hash`. Ledger живёт в памяти сервера,

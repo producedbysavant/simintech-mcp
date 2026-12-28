@@ -140,6 +140,15 @@ SHORT_DESCRIPTIONS = {
     "rename_blocks": (
         "Переименовать блоки картой имён; временные имена против коллизий."
     ),
+    "add_block_property": (
+        "Добавить свойство или параметр блока: addproperty/addparameter."
+    ),
+    "c_block_ports": "Создать порты «Внешней DLL» через SetPortCount.",
+    "c_block_embed": (
+        "Поставить «Внешняя DLL», задать свойства и порты."
+    ),
+    "c_block_build": "Собрать DLL из C-проекта разрешённым gcc.",
+    "c_block_generate": "Сгенерировать DLL: mmain //cgloadconfig и /gencode.",
 }
 
 #: Группа инструмента для поиска. Ключ: имя модуля инструмента.
@@ -164,6 +173,7 @@ _MODULE_TAGS = {
     "screenshot": "screenshot",
     "signal_table": "blocks",
     "rename": "blocks",
+    "c_blocks": "blocks",
     "sizes": "blocks",
     "fits": "layout",
     "workflows": "workflow",
