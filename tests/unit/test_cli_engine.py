@@ -49,6 +49,17 @@ def _fake_result(cmd, *, returncode=0, stdout=b"", stderr=b""):
     return done
 
 
+def _touch_fresh(path):
+    """Сделать mtime заведомо новее отметки старта операции.
+
+    На ФС с грубым временем и при быстром fake-раннере mtime файла может
+    оказаться чуть раньше `time_ns`, снятого до запуска процесса.
+    """
+    target = Path(path)
+    stamp = time.time_ns() + 1_000_000_000
+    os.utime(target, ns=(stamp, stamp))
+
+
 def _project(tmp_path, name="model.prt", *, src=None):
     folder = Path(src) if src is not None else tmp_path / "src"
     folder.mkdir(parents=True, exist_ok=True)
@@ -378,6 +389,7 @@ def test_run_macro_output_proof_uses_format_validator(tmp_path, monkeypatch):
         cwd = Path(kwargs.get("cwd"))
         time.sleep(0.01)
         (cwd / "out.xprt").write_text(VALID_XPRT, encoding="utf-8")
+        _touch_fresh(cwd / "out.xprt")
         return _fake_result(cmd, returncode=0)
 
     result = cli_engine.run_macro(
@@ -485,6 +497,7 @@ def test_convert_project_stages_copies_and_publishes_verified(tmp_path):
         assert staged_out != str(out)
         with open(staged_out, "w", encoding="utf-8") as handle:
             handle.write(VALID_XPRT)
+        _touch_fresh(staged_out)
         return _fake_result(cmd, returncode=0)
 
     result = cli_engine.convert_project(
@@ -575,6 +588,7 @@ def test_convert_project_crash_after_write_is_partial_not_published(
         staged_out = cmd[cmd.index("/saveas") + 1]
         with open(staged_out, "w", encoding="utf-8") as handle:
             handle.write(VALID_XPRT)
+        _touch_fresh(staged_out)
         return _fake_result(cmd, returncode=0xC000041D)
 
     result = cli_engine.convert_project(
@@ -597,6 +611,7 @@ def test_convert_project_concurrent_target_change_is_not_overwritten(
         staged_out = cmd[cmd.index("/saveas") + 1]
         with open(staged_out, "w", encoding="utf-8") as handle:
             handle.write(VALID_XPRT)
+        _touch_fresh(staged_out)
         out.write_text("concurrent-writer", encoding="utf-8")
         return _fake_result(cmd, returncode=0)
 
@@ -646,6 +661,7 @@ def test_convert_project_allows_space_and_cyrillic_paths(tmp_path):
         staged_out = cmd[cmd.index("/saveas") + 1]
         with open(staged_out, "w", encoding="utf-8") as handle:
             handle.write(VALID_XPRT)
+        _touch_fresh(staged_out)
         return _fake_result(cmd, returncode=0)
 
     result = cli_engine.convert_project(
@@ -712,6 +728,7 @@ def test_run_project_file_verifies_output_and_time_lines(tmp_path):
         cwd = Path(kwargs.get("cwd"))
         (cwd / "out.txt").write_text("t=0 y=1\nt=10 y=2\n",
                                      encoding="utf-8")
+        _touch_fresh(cwd / "out.txt")
         return _fake_result(cmd, returncode=0)
 
     result = cli_engine.run_project_file(
@@ -831,6 +848,7 @@ def test_cli_engine_delegates_to_library_executor(monkeypatch, tmp_path):
         staged_out = cmd[cmd.index("/saveas") + 1]
         with open(staged_out, "w", encoding="utf-8") as handle:
             handle.write(VALID_XPRT)
+        _touch_fresh(staged_out)
         return _fake_result(cmd, returncode=0)
 
     cli_engine.convert_project(
