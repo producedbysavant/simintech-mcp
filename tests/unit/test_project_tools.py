@@ -526,6 +526,41 @@ async def test_save_project_defaults_to_xml(monkeypatch, tmp_path):
 
 
 @pytest.mark.anyio
+async def test_save_project_xml_visible_false_still_shows_form(
+        monkeypatch, tmp_path):
+    """XML-ветка требует FormShow даже при visible=False.
+
+    SaveProjectXML на скрытой форме mmain.exe зависает или падает; поэтому
+    для `.xprt` форма показывается всегда, а ответ честно называет это.
+    """
+    target = tmp_path / "m.xprt"
+    project = _install_savable(monkeypatch)
+
+    text = _text(await mcp.call_tool(
+        "save_project", {"path": str(target), "visible": False}))
+
+    assert project.calls == [("show_form", None), ("xml", _temp_of(target))]
+    assert "форма проекта показана принудительно" in text
+    assert target.exists()
+
+
+@pytest.mark.anyio
+async def test_save_project_binary_visible_false_skips_form(
+        monkeypatch, tmp_path):
+    """Бинарная headless-запись остаётся без FormShow."""
+    target = tmp_path / "m.prt"
+    project = _install_savable(monkeypatch)
+
+    text = _text(await mcp.call_tool(
+        "save_project", {"path": str(target), "binary": True,
+                         "visible": False}))
+
+    assert project.calls == [("binary", _temp_of(target))]
+    assert "Headless-сохранение" in text
+    assert target.exists()
+
+
+@pytest.mark.anyio
 async def test_save_project_refuses_missing_parent_before_com(
         monkeypatch, tmp_path):
     """Отсутствующий каталог отвергается до COM и до показа формы."""

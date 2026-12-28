@@ -384,7 +384,8 @@ def _finish_active_call(future: "Future[Any]") -> None:
 
 
 def _schedule_rescue_exit(
-        future: Optional["Future[Any]"] = None) -> None:
+        future: Optional["Future[Any]"] = None,
+        client: Optional[Any] = None) -> None:
     """Завершить сервер, если после disconnect COM-поток так и не ожил.
 
     Мьютекс Windows принадлежит потоку-владельцу; если COM-вызов завис
@@ -409,11 +410,21 @@ def _schedule_rescue_exit(
             try:
                 from . import profile_diag
                 info = profile_diag.lock_diagnostics()
-                own_lock = (
-                    info.get("owner_pid") == os.getpid()
-                    and (info.get("mutex_held") is True
-                         or bool(info.get("owner_file_exists"))
-                         or bool(info.get("state_file_exists"))))
+                if client is not None:
+                    # Решение по аренде снятого клиента, а не по PID:
+                    # новый живой клиент того же сервера мог успеть взять
+                    # профиль заново, и его нельзя принимать за зависший.
+                    own_lock = bool(getattr(client, "_lease_held", False))
+                    if (not own_lock
+                            and info.get("mutex_held") is False
+                            and info.get("owner_pid") == os.getpid()):
+                        _cleanup_own_profile_files()
+                else:
+                    own_lock = (
+                        info.get("owner_pid") == os.getpid()
+                        and (info.get("mutex_held") is True
+                             or bool(info.get("owner_file_exists"))
+                             or bool(info.get("state_file_exists"))))
             except Exception:                              # noqa: BLE001
                 own_lock = False
             if still_stuck or own_lock:
@@ -530,6 +541,23 @@ def _mark_fatal(exc: BaseException) -> None:
         pass
 
 
+def _shutdown_rescued_client(client: Any) -> None:
+    """Закрыть снятый клиент и освободить аренду в COM-потоке-владельце."""
+    try:
+        shutdown = getattr(client, "shutdown", None)
+        if callable(shutdown):
+            result = shutdown()
+            if (result is not False
+                    and not getattr(client, "_lease_held", True)):
+                _cleanup_own_profile_files()
+            return
+        release = getattr(client, "disconnect", None)
+        if callable(release):
+            release()
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def _force_rescue() -> str:
     """Снять зависшую сессию **без COM**: свой процесс по идентичности и сброс.
 
@@ -641,21 +669,18 @@ def _force_rescue() -> str:
     # только из него, поэтому спасательный путь состояние сбрасывает, а
     # замок не трогает и честно называет это в ответе.
     _session.reset_session(release_lock=False)
-    if (stuck_future is not None and not stuck_future.done()
-            and client is not None):
-        # Освободить аренду может только COM-поток-владелец. Когда зависший
-        # future всё же завершится (например, после снятия своего процесса),
-        # callback выполнится в этом потоке и выполнит shutdown клиента.
+    if stuck_future is not None and client is not None:
+        # Освободить аренду может только COM-поток-владелец. Callback
+        # выполняется в потоке, завершившем future, но при уже завершённом
+        # future add_done_callback вызывает его в текущем потоке; поэтому
+        # shutdown всегда ставится задачей в `_COM_EXECUTOR`. Иначе, когда
+        # снятие mmain успевает завершить future ещё до привязки callback,
+        # аренда оставалась за мёртвым процессом до аварийного выхода сервера
+        # и клиент получал Connection closed до ручного реконнекта.
         def _cleanup_after_stuck(
                 _future: Any, _client: Any = client) -> None:
             try:
-                shutdown = getattr(_client, "shutdown", None)
-                if callable(shutdown):
-                    shutdown()
-                else:
-                    release = getattr(_client, "disconnect", None)
-                    if callable(release):
-                        release()
+                _COM_EXECUTOR.submit(_shutdown_rescued_client, _client)
             except Exception:                              # noqa: BLE001
                 pass
 
@@ -663,7 +688,7 @@ def _force_rescue() -> str:
             stuck_future.add_done_callback(_cleanup_after_stuck)
         except Exception:                                      # noqa: BLE001
             pass
-    _schedule_rescue_exit(stuck_future)
+    _schedule_rescue_exit(stuck_future, client=client)
     _stuck_call = None
     lock_note = ""
     try:

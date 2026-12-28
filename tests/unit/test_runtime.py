@@ -507,7 +507,59 @@ def test_rescue_releases_stuck_client_when_future_finishes(monkeypatch):
     assert "Процесс PID 4242 снят." in text
     assert cleaned == []
     future.set_result(None)
+    from time import monotonic, sleep
+    deadline = monotonic() + 2.0
+    while not cleaned and monotonic() < deadline:
+        sleep(0.01)
     assert cleaned == ["shutdown"]
+
+
+def test_rescue_releases_already_done_client_in_com_thread(monkeypatch):
+    """Снятие mmain успело завершить future до привязки callback.
+
+    Тогда `add_done_callback` выполняется в спасательном потоке, а не в
+    COM-потоке. Освобождение аренды обязано уйти задачей в COM-поток,
+    иначе мьютекс остаётся за мёртвым процессом и сервер завершается с
+    Connection closed до ручного реконнекта.
+    """
+    from types import SimpleNamespace
+
+    from simintech_api import SessionOwnership
+    from simintech_api.utils import processes as processes_mod
+
+    cleaned = []
+
+    class _Client:
+        ownership = SessionOwnership.OWNED
+        session_pid = 4242
+        session_identity = SimpleNamespace(
+            pid=4242, created_at=10.0,
+            executable="C:\\SimInTech\\mmain.exe")
+
+        def shutdown(self):
+            import threading
+            cleaned.append(threading.current_thread().name)
+
+    future = Future()
+    future.set_result(None)
+    monkeypatch.setattr(
+        runtime, "_stuck_call",
+        runtime._StuckCall(tool="tool", at=0.0, future=future))
+    monkeypatch.setattr(session, "current_client", lambda: _Client())
+    monkeypatch.setattr(
+        processes_mod, "terminate_owned_process",
+        lambda *args, **kwargs: True)
+    monkeypatch.setattr(session, "reset_session", lambda **kwargs: None)
+
+    text = runtime._force_rescue()
+
+    assert "Процесс PID 4242 снят." in text
+    from time import monotonic, sleep
+    deadline = monotonic() + 2.0
+    while not cleaned and monotonic() < deadline:
+        sleep(0.01)
+    assert len(cleaned) == 1
+    assert cleaned[0].startswith("simintech-com")
 
 
 def test_rescue_without_process_identity_does_not_terminate(monkeypatch):

@@ -849,7 +849,10 @@ def save_project(path: str, binary: bool = False,
             и требовать признак окна в файле: так сохранённый проект
             открывается в GUI с окном модели. False: для headless и
             параллельных кейсов: форма не показывается, признак окна не
-            проверяется, файл открывается в GUI без окна модели.
+            проверяется, файл открывается в GUI без окна модели. Для XML
+            (`binary=False`) форма всё равно показывается: SaveProjectXML на
+            скрытой форме mmain.exe зависает или падает, поэтому XML
+            сохраняется с видимым окном модели.
     """
     project = session.ensure_project()
     try:
@@ -870,13 +873,20 @@ def save_project(path: str, binary: bool = False,
             f"`SaveProjectBinary` может зависнуть вместе с COM-потоком, а "
             f"спасательный `disconnect` встанет за ним в очередь. Остановите "
             f"расчёт (`stop`) и повторите; файл не тронут.")
-    if visible:
+    effective_visible = visible or not binary
+    if effective_visible:
         project.show_form()
-        tail = (" Форма проекта показана: без этого файл открывался бы в GUI "
-                "без окна модели.")
+        if visible:
+            tail = (" Форма проекта показана: без этого файл открывался бы в "
+                    "GUI без окна модели.")
+        else:
+            tail = (" XML-запись: форма проекта показана принудительно: "
+                    "без FormShow SaveProjectXML на скрытой форме mmain.exe "
+                    "зависает или падает; файл откроется в GUI с окном "
+                    "модели.")
     else:
-        # Headless: форму не показываем и признак окна не требуем - иначе
-        # молчаливый прогон и параллельные кейсы упирались бы в отказ.
+        # Headless-ветка только для бинарного формата: SaveProjectBinary
+        # на скрытой форме работает, а SaveProjectXML нет.
         tail = (" Headless-сохранение: форма не показывается, файл "
                 "откроется в GUI без окна модели.")
 
@@ -892,7 +902,7 @@ def save_project(path: str, binary: bool = False,
         else:
             project.save_xml(tmp)
         _verify_saved(tmp, before)
-        if visible:
+        if effective_visible:
             _require_visible(tmp, binary)
     except _UnverifiedSave as exc:
         # Запись состоялась, но проверка не прочитала файл (антивирус,
