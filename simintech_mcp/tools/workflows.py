@@ -20,8 +20,11 @@ from simintech_api.utils.processes import get_mmain_pids
 
 from .. import __version__, runtime, sandbox, session, skills, surface
 from ..app import mcp
+from ..port_layout import (auto_terminal_blocks, spec_levels,
+                           validate_auto_terminals)
 from ..solver_diagnostics import accepted_stall_note, read_diagnostics_result
-from ..specs import ModelSpec, WireSpec, render_model_text
+from ..specs import (ModelSpec, WireSpec, parse_endpoint,
+                     render_model_text)
 from .blocks import get_block_params, list_blocks
 from .check_model import audit_routing, check_model_layout
 from .files import read_output_file, summarize_output_file
@@ -32,11 +35,10 @@ from .project import create_project, set_calc_time
 from .project import status as project_status
 from .screenshot import save_screenshot
 from .simulation import get_time, run, step
+from .terminal_layout import place_spec_terminals
 from .wires import check_wire_endpoints, connect, list_wires
 
 
-_ENDPOINT_RE = re.compile(
-    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*):(?P<kind>out|in):(?P<index>\d+)$")
 _BLOCK_LINE_RE = re.compile(
     r"^\s+(?P<name>\S+)\s+\[(?P<cls>[^\]]+)\]\s+\(id=(?P<id>\d+)\)\s*$")
 
@@ -55,12 +57,12 @@ def _block_names(text: str) -> Dict[str, str]:
 
 
 def _parse_endpoint(value: str, expected_kind: str) -> tuple[str, int]:
-    match = _ENDPOINT_RE.match(value)
-    if match is None or match.group("kind") != expected_kind:
+    try:
+        return parse_endpoint(value, expected_kind)
+    except ValueError as exc:
         raise ToolError(
             f"конец провода {value!r} должен быть в формате "
-            f"имя:{expected_kind}:N")
-    return match.group("name"), int(match.group("index"))
+            f"имя:{expected_kind}:N") from exc
 
 
 def _resolve_wire_endpoints(
@@ -328,12 +330,25 @@ def build_model(spec: Optional[ModelSpec] = None,
     его отсутствии создаёт новый. new_project=True закрывает текущий проект;
     при несохранённых правках вызов отказывает, пока их не сохранить.
 
-    Если `points` заданы у всех блоков спецификации, `layout=True` не
+    Если `points` заданы у блоков спецификации, `layout=True` не
     переставляет их: координаты остаются из спеки, а линии только
-    нормализуются. Если `points` есть только у части блоков, вызов
-    отказывает до импорта: иначе остальные блоки остались бы в точке
-    импорта или потеряли бы свои координаты. Иначе раскладка идёт
-    `layout_place` как раньше.
+    нормализуются. У терминальных классов (порт-блоки, «В память»/«Из
+    памяти», списки сигналов, ВМ-СИТ) `points` можно не задавать в
+    авто-режиме (заданы `points` у блоков уровня или `layout=False`): сервер
+    рассчитает координаты по фактическим портам главного блока и проводам.
+    Порт `k` из `N` главного блока высотой `H` с центром `cy_main`:
+    `Y_main = (cy_main - H/2) + H*(2k+1)/(2N)`; центр терминала
+    `cy_term = Y_main - port_offset(h_term, j, M)`, где `port_offset` -
+    смещение подключённого порта терминала от его центра (у однопортового
+    0). X отсчитывается от краёв блоков с зазором `TERMINAL_GAP`; явные
+    `points` терминала сохраняются. Терминал без `points` в авто-режиме
+    обязан иметь провод к не-терминальному блоку, иначе вызов отказывает до
+    импорта. Если `points` заданы у части не-терминальных блоков, вызов тоже
+    отказывает до импорта. Вложенные `subsystem` обходятся по путям уровней,
+    если на их уровне заданы `points` (или `layout=False`). Без явных `points`
+    раскладка идёт `layout_place`, который сам привязывает подключённые
+    терминалы; при `layout=False` терминалы ставятся относительно
+    фактического положения главного блока.
 
     Args:
         spec: ModelSpec - модель блоками и проводами; ровно один источник
@@ -353,14 +368,45 @@ def build_model(spec: Optional[ModelSpec] = None,
     if (spec is None) == (not model_text.strip()):
         raise ToolError(
             "нужен ровно один источник: spec или model_text")
-    if spec is not None and layout:
-        pointed = [block for block in spec.blocks if block.points]
-        if pointed and len(pointed) != len(spec.blocks):
+    explicit_any = False
+    top_auto_active = False
+    active_paths: set[tuple[str, ...]] = set()
+    if spec is not None:
+        levels = spec_levels(spec)
+        auto_top = set(auto_terminal_blocks(levels[0]))
+        non_auto = [
+            block for block in spec.blocks
+            if block.name.lower() not in auto_top
+        ]
+        if layout:
+            pointed = [block for block in non_auto if block.points]
+            if pointed and len(pointed) != len(non_auto):
+                raise ToolError(
+                    "points заданы не для всех блоков: раскладка либо "
+                    "сохранит координаты и оставит остальные блоки на месте "
+                    "импорта, либо перезапишет points. Терминальные блоки "
+                    "могут не задавать points (координаты рассчитает "
+                    "сервер); остальным задайте points или layout=False.")
+        explicit_any = any(block.points for block in spec.blocks)
+        top_auto_active = bool(auto_top) and (explicit_any or not layout)
+        nested_active: set[tuple[str, ...]] = {
+            level.path for level in levels
+            if level.path and auto_terminal_blocks(level)
+            and (not layout or any(
+                block.points_given for block in level.blocks.values()))
+        }
+        active_paths = set(nested_active)
+        if top_auto_active:
+            active_paths.add(())
+        problems = validate_auto_terminals(
+            spec, active_paths=active_paths)
+        if problems:
             raise ToolError(
-                "points заданы не для всех блоков: раскладка либо сохранит "
-                "координаты и оставит остальные блоки на месте импорта, либо "
-                "перезапишет points. Задайте points для всех блоков или "
-                "layout=False.")
+                "Терминальные блоки без points: "
+                + "; ".join(problems)
+                + ". Задайте points или добавьте провод "
+                  "терминальный_блок:out:N -> главный:in:K (или "
+                  "главный:out:J -> терминальный_блок:in:N).")
 
     notes: List[str] = []
     notes.append(_project_or_create(project_hint, end_time, new_project))
@@ -411,6 +457,31 @@ def build_model(spec: Optional[ModelSpec] = None,
                 + ". Блоки созданы, провода не создавались. Проверьте имена "
                   "блоков и индексы портов (0-based), затем повторите "
                   "build_model.")
+        if active_paths:
+            try:
+                placed = place_spec_terminals(
+                    spec, include_top=top_auto_active,
+                    active_paths=active_paths)
+            except ToolError as exc:
+                detail = str(exc)
+                if detail.startswith("Применение координат терминалов"):
+                    tail = (
+                        " Блоки созданы, верхнеуровневые провода не "
+                        "создавались; часть координат могла примениться, "
+                        "повторите build_model после восстановления COM.")
+                else:
+                    if not detail.startswith(
+                            "Координаты терминалов не рассчитаны"):
+                        detail = (
+                            f"Координаты терминалов не рассчитаны: {detail}")
+                    tail = (
+                        " Блоки созданы, верхнеуровневые провода не "
+                        "создавались (провода внутри subsystem созданы "
+                        "импортом текста); задайте points терминальным "
+                        "блокам или исправьте провода.")
+                raise ToolError(f"{detail}.{tail}") from exc
+            if placed:
+                notes.append(placed)
         connected = 0
         failed_wires = 0
         for wire, src, out_index, dst, in_index in resolved:
@@ -431,10 +502,8 @@ def build_model(spec: Optional[ModelSpec] = None,
             "для надёжной сборки используйте spec.")
 
     if layout:
-        pointed = ([block for block in spec.blocks if block.points]
-                   if spec is not None else [])
         try:
-            if pointed and spec is not None:
+            if spec is not None and explicit_any:
                 notes.append(layout_place(normalize_only=True))
                 notes.append(
                     "Раскладка не пересчитывалась: у блоков заданы points; "

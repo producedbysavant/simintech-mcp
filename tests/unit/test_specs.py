@@ -9,6 +9,7 @@ from simintech_mcp.specs import (
     BlockSpec,
     ModelSpec,
     WireSpec,
+    parse_endpoint,
     render_model_text,
 )
 
@@ -207,3 +208,32 @@ def test_nan_prop_rejected():
             BlockSpec(name="k", type="Константа",
                       props={"a": float("nan")}),
         ])
+
+
+def test_empty_points_rejected():
+    """points=[] не означает «координаты не заданы»: это ошибка схемы."""
+    with pytest.raises(ValidationError):
+        BlockSpec(name="k", type="Константа", points=[])
+
+
+def test_parse_endpoint_splits_name_and_index():
+    assert parse_endpoint("k_0:out:2", "out") == ("k_0", 2)
+    assert parse_endpoint("in_1:in:0", "in") == ("in_1", 0)
+
+
+def test_parse_endpoint_rejects_wrong_kind_and_newline():
+    with pytest.raises(ValueError):
+        parse_endpoint("k_0:in:0", "out")
+    with pytest.raises(ValueError):
+        parse_endpoint("k_0:out:0\n", "out")
+
+
+def test_wire_endpoint_with_newline_rejected():
+    with pytest.raises(ValidationError):
+        ModelSpec(
+            blocks=[
+                BlockSpec(name="a", type="Константа"),
+                BlockSpec(name="b", type="Усилитель"),
+            ],
+            wires=[WireSpec(src="a:out:0\n", dst="b:in:0")],
+        )
