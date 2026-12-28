@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, List, Tuple
 
 from fastmcp.exceptions import ToolError
-from simintech_api.core.block import Block
 from simintech_api.model_operations import (
     build_export_model_text_body,
     build_import_model_text_body,
@@ -40,7 +39,7 @@ from simintech_api.script_probe import (
     ContourOutcome,
 )
 
-from .. import runtime, sandbox, session
+from .. import page_index, runtime, sandbox, session
 from ..app import mcp
 from .page_script import (
     change_report,
@@ -222,19 +221,22 @@ def export_model_text() -> str:
             "в тот же файл откажет, а копия в другой файл останется "
             "устаревшей.\n")
     page = session.ensure_project().get_current_page()
-    blocks: "List[Block]" = []
+    page_idx: "page_index.PageIndex | None" = None
+    entries: "tuple[Any, ...]" = ()
     signatures_error = ""
     try:
-        blocks = page.get_blocks()
+        page_idx = page_index.for_page(page)
+        entries = page_idx.entries
     except Exception:                                         # noqa: BLE001
         signatures_error = ("Подписи ячеек памяти и ветвей не собрались: "
                             "перечислить блоки страницы не удалось.\n")
     text, truncated, outcome, text_path = page_export_text()
     notes = ""
-    if not signatures_error:
+    if not signatures_error and page_idx is not None:
         try:
-            notes = _identity_notes(blocks,
-                                    _parse_wire_probe(_wire_probe_lines()))
+            notes = _identity_notes(
+                entries,
+                _parse_wire_probe(_wire_probe_lines(index=page_idx)))
         except Exception:                                     # noqa: BLE001
             notes = ("Подписи ячеек памяти и ветвей не собрались "
                      "(внутренняя ошибка чтения) — текст выгрузки полный.\n")
@@ -443,9 +445,15 @@ def import_model_text(model_text: str) -> str:
     roles = _text_wire_roles(model_text)
     wires_before = _wire_count()
     before = object_names()
-    outcome, restored = run_contour(
-        build_import_model_text_body(model_text),
-        failed="собрать модель из текста не удалось")
+    try:
+        outcome, restored = run_contour(
+            build_import_model_text_body(model_text),
+            failed="собрать модель из текста не удалось")
+    except Exception:
+        # Сбой моста мог оставить частично созданные объекты: индекс
+        # страницы обязан пересобраться до следующего чтения.
+        page_index.invalidate()
+        raise
     try:
         refuse_contour_failure(
             outcome, failed="сборка модели",
@@ -453,6 +461,9 @@ def import_model_text(model_text: str) -> str:
                           "сверьте `list_blocks`/`list_wires`; прежний "
                           "скрипт страницы возвращён."))
     except ToolError as exc:
+        # Обрыв мог изменить модель частично: индекс страницы обязан
+        # пересобраться до любого чтения в ответе и до повторного вызова.
+        page_index.invalidate()
         # Диагноз not-compiled — самый дорогой: текст ошибки виден только в
         # окне редактора SimInTech. Повтор имени записи — единственная
         # причина, которую можно назвать по тексту, и частая на круге
@@ -469,6 +480,9 @@ def import_model_text(model_text: str) -> str:
                 f"проекта."
             ) from exc
         raise
+    # Импорт изменил страницу внутри инструмента; поколение сессии вырастет
+    # только после ответа, поэтому индекс сбрасывается здесь явно.
+    page_index.invalidate()
     after = object_names()
     wires_after = _wire_count()
     return (
@@ -496,15 +510,14 @@ def _install_autosize_scripts(new_names: set[str]) -> str:
 
     try:
         page = session.ensure_project().get_main_page()
+        page_idx = page_index.for_page(page)
         targets: List[Tuple[Any, str]] = []
-        for block in page.get_blocks():
-            try:
-                name = block.get_name()
-                class_name = str(block.class_name).strip()
-            except Exception:                                  # noqa: BLE001
+        for entry in page_idx.entries:
+            if not entry.name_ok:
                 continue
-            if name in new_names and script_text(class_name) is not None:
-                targets.append((block, class_name))
+            class_name = entry.class_name.strip()
+            if entry.name in new_names and script_text(class_name) is not None:
+                targets.append((entry.block, class_name))
         if not targets:
             return ""
         result = install_scripts(

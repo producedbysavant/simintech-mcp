@@ -20,8 +20,8 @@ from simintech_api.catalog import decode_xprt_value
 
 from .. import runtime, session
 from ..app import mcp
+from ..project_snapshot import SnapshotError, snapshot_for_project
 from .layout import first_point
-from .xprt import snapshot_xprt
 
 
 #: Классы подписей и записи `visual_props`, где лежит текст. Замер на
@@ -297,7 +297,11 @@ def list_annotations() -> str:
     повреждённый проект за модель без подписей.
     """
     project = session.ensure_project()
-    xml_text = snapshot_xprt(project)
+    try:
+        snapshot = snapshot_for_project(project)
+        xml_text = snapshot.xml_text()
+    except SnapshotError as exc:
+        raise ToolError(str(exc)) from exc
     try:
         root = ET.fromstring(xml_text)
     except (ParseError, DefusedXmlException) as exc:

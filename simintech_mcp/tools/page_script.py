@@ -77,8 +77,16 @@ def fresh_name(base: str) -> str:
 
 
 def bridge() -> ScriptBridge:
-    """Мост для текущего проекта — общая часть всех инструментов модуля."""
-    return ScriptBridge(session.ensure_client(), session.ensure_project().id)
+    """Мост для текущего проекта — общая часть всех инструментов модуля.
+
+    Форма проекта показывается до любого вызова моста: внутренний
+    `_prepare` снимает `.xprt` через `SaveProjectXML`, который на скрытой
+    форме mmain.exe может зависнуть или упасть с 0xc0000005.
+    """
+    client = session.ensure_client()
+    project = session.ensure_project()
+    session.show_form_for_snapshot(project)
+    return ScriptBridge(client, project.id)
 
 
 def object_names() -> list[str]:
@@ -89,14 +97,12 @@ def object_names() -> list[str]:
     инструмента берёт главную — для отчёта это было бы расхождение на модели,
     где работа идёт внутри субмодели.
     """
+    from .. import page_index
+
     page = session.ensure_project().get_current_page()
-    names: list[str] = []
-    for obj in page.get_blocks():
-        try:
-            names.append(obj.get_name())
-        except Exception:                                            # noqa: BLE001
-            names.append("(без имени)")
-    return names
+    index = page_index.for_page(page)
+    return [entry.name if entry.name_ok and entry.name_direct
+            else "(без имени)" for entry in index.entries]
 
 
 def change_report(before: list[str], after: list[str],
@@ -218,6 +224,22 @@ def require_stopped(project: Any, token: str, what: str) -> None:
             f"расчёт (`stop`) и повторите.")
 
 
+def reset_page_caches() -> None:
+    """Сбросить кэши страницы и снимка после контурного прогона.
+
+    Поколение сессии растёт только после возврата мутирующего инструмента,
+    поэтому чтение страницы внутри того же инструмента после контура могло
+    получить прошлое состояние из кэша. Сброс идёт на любом исходе, включая
+    отказ моста: тело могло частично отработать.
+    """
+    from .. import page_index
+
+    page_index.clear()
+    from .. import project_snapshot
+
+    project_snapshot.clear_cache()
+
+
 def run_contour(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
     """Выполнить тело контуром: `(исход, прежний скрипт)`, либо отказ `ToolError`.
 
@@ -243,7 +265,6 @@ def run_contour(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
     try:
         run = bridge().run_page_script(body, path)
     except ScriptBridgeError as exc:
-        discard_result(path)
         # Структурный признак, а не текст: `ScriptBridgeUnsafeStateError`
         # оборачивает первичную ошибку и может содержать ту же фразу, но там
         # прежний скрипт не восстановлен, и повторять вызов нельзя.
@@ -261,7 +282,9 @@ def run_contour(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
             "модель считает: неподключённый вход останавливает расчёт всей "
             "модели молча."
         ) from exc
-    discard_result(path)
+    finally:
+        reset_page_caches()
+        discard_result(path)
     return run.outcome, run.restored_script
 
 
@@ -282,7 +305,6 @@ def run_metadata(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
     try:
         run = bridge().run_page_script_init(body, path)
     except ScriptBridgeError as exc:
-        discard_result(path)
         locked = (not isinstance(exc, ScriptBridgeUnsafeStateError)
                   and isinstance(exc.__cause__, PermissionError))
         hint = (
@@ -295,7 +317,9 @@ def run_metadata(body: str, *, failed: str) -> Tuple[ContourOutcome, str]:
             "проект; роста модельного времени он не ждёт, но модельное время "
             "сбрасывает."
         ) from exc
-    discard_result(path)
+    finally:
+        reset_page_caches()
+        discard_result(path)
     return run.outcome, run.restored_script
 
 

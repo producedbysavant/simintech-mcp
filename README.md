@@ -15,6 +15,8 @@ MCP-сервер (FastMCP) для управления средой динами
 |---|---|
 | `app.py` | единственный экземпляр `FastMCP` |
 | `runtime.py` | COM-поток, контракт отказа (`isError`), журнал вызовов |
+| `execution/` | режимы `auto/cli/file/com`, планировщик маршрутов до вызова, пассивная служба состояния |
+| `route_manifest.py` | явный реестр 81 инструмента: обработчик, эффект, варианты маршрута, статусы и доказательства |
 | `session.py` | состояние сессии: клиент, проект, созданные линии |
 | `sandbox.py` | песочница результатов и ограниченное чтение |
 | `tables.py` | разбор числовых таблиц — чистый, без файловой системы |
@@ -108,9 +110,24 @@ pip install -e ".[test]"
 
 Зависимость `simintech-api` берётся из
 [`simintech-code`](https://github.com/producedbysavant/simintech-code) по
-ревизии: сейчас это squash-коммит `main` после PR #113
-(`@f191c48c06a2d96a7843b92854a9baf345cda93a`, режим метаданных
-`ScriptBridge` без ожидания роста времени).
+ревизии: сейчас это squash-коммит `main` после PR #115
+(`@43672ec91caaca15bee44bcaca22141d7f56614a`): единый headless-исполнитель
+`simintech_api.headless` (аренда профиля, Job/группа процессов, изолированная
+рабочая копия, журнал и независимая проверка результата), необязательная
+группа `com` с `comtypes` и адаптеры CLI/SDB. Ревизия отправлена в origin и
+закреплена полным SHA до выпуска.
+
+Базовые файловые и CLI-инструменты работают без `comtypes`. Для живого COM на
+Windows поставьте необязательную группу:
+
+```bash
+pip install -e ".[com]"         # из дерева разработки
+pip install "simintech-mcp[com]"  # из поставки
+```
+
+Группа `com` ссылается на `simintech-api[com]` с той же закрепленной ревизией и
+не дублирует `comtypes`; при отсутствии `comtypes` `COMClient.connect()` даёт
+понятный отказ с указанием этой группы.
 
 Для выпусков политика владельца предпочитает **релизный тег** (`@vX.Y.Z`):
 
@@ -157,8 +174,9 @@ claude mcp add simintech -- simintech-mcp
 | Проекты | `create_project`, `open_project`, `reload_project`, `save_project`, `close_project`, `set_calc_time` |
 | Пакет проектов | `create_pack`, `open_pack`, `close_pack`, `list_pack_projects`, `select_pack_project`, `pack_run`, `pack_step`, `pack_stop` |
 | Настройки проекта | `get_project_config`, `set_project_config` |
-| Блоки и связи | `add_block`, `remove_block`, `rename_block`, `rename_blocks`, `connect`, `connect_branch`, `connect_ports`, `disconnect_wire`, `list_blocks`, `list_wires` |
+| Блоки и связи | `add_block`, `remove_block`, `rename_block`, `rename_blocks`, `connect`, `connect_branch`, `connect_ports`, `disconnect_wire`, `list_blocks`, `list_wires`, `apply_edits` |
 | Си-блоки | `add_block_property`, `c_block_ports`, `c_block_embed`, `c_block_build`, `c_block_generate` |
+| CLI без COM | `convert_project`, `run_macro_file`, `run_project_file` |
 | Параметры | `get_block_params`, `set_block_param`, `insert_signals`, `remove_signals`, `set_block_size`, `fit_port_blocks`, `fit_value_labels` |
 | Расчёт | `run`, `step`, `stop`, `get_time` |
 | Сигналы | `list_signals`, `get_signal`, `set_signal`, `export_signal_db` |
@@ -167,15 +185,15 @@ claude mcp add simintech -- simintech-mcp
 | Model IR | `load_model`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `inspect_submodel` |
 | SystemSpec | `build_and_verify` |
 | Языковой слой | `get_page_script`, `set_page_script`, `get_block_script`, `set_block_script`, `run_page_script`, `inject_submodel_script` |
-| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack`, `c_block_build`, `c_block_generate` |
+| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack`, `c_block_build`, `c_block_generate`, `convert_project`, `run_macro_file`, `run_project_file` |
 | Layout | `layout_place`, `fit_view`, `audit_routing`, `check_model_layout`, `set_block_center` |
 | Снимок схемы | `save_screenshot` (кадр подгоняется сам; `fit=False` — текущий вид) |
 | Справка | `help_text`, `search_language_functions`, `get_language_function` |
 | Композиты | `doctor`, `build_model`, `build_and_verify`, `inspect_model`, `simulate`, `format_model` |
 
-Всего инструментов: 82. Видимое ядро в `tools/list`; полный каталог в
+Всего инструментов: 86. Видимое ядро в `tools/list`; полный каталог в
 `simintech://tools` и через `search_tools`; `SIMINTECH_MCP_DISCOVERY=all`
-возвращает все 82.
+возвращает все 86.
 
 `record_experiment` прикрепляет запись `experiment-record/1` к снимку по
 полным `structure_hash` и `content_hash`. Ledger живёт в памяти сервера,
@@ -184,6 +202,45 @@ claude mcp add simintech -- simintech-mcp
 `query_model(query="experiments")`, а `query_model(influence)` применяет их;
 `forget_experiment` очищает одну запись или пару хешей. Отрицательное
 наблюдение не доказывает отсутствие влияния.
+
+**CLI без COM (`convert_project`, `run_macro_file`, `run_project_file`)**
+работают через общий `simintech_api.headless`: исходник и sidecar-файлы не
+меняются, среда получает изолированную копию задания и временное назначение,
+результат независимо проверяется парсером библиотеки и только затем
+атомарно публикуется. `convert_project` по умолчанию пишет результат в
+каталог результатов (`SIMINTECH_OUTPUT_DIR`) с противоположным расширением;
+цель обязана лежать в разрешенном корне записи и вне каталога исходника.
+Ответ называет `process_status`, `effect_status`, `publication_status`,
+`cleanup_status`, `opid`, код возврата, ревизию, артефакты и лог. Экспертный
+макрос `run_macro_file` не переписывается подстановками: без объявленного
+доказательства он честно `unverified`; маркер принимается только свежий, с
+уникальным `marker_token` и явным `opid`, объявленный `output_path`
+подтверждается независимой проверкой формата (`verify_result_file`, например
+`.xprt/.xml/.pak`; `.json` проверяется только на синтаксис, а текстовый выход
+без ожиданий остаётся `unverified`), а `expected_sha256` проверяется только
+вместе с маркером.
+`run_project_file` без `end_time` подтверждает результат (`verified`) по
+свежему сохраненному выходу и совпавшим `expected_lines`/`expected_text`; при
+заданном `end_time` одного файла недостаточно: достигнутое время и причина
+останова требуют отдельного валидатора или итогового маркера модели, поэтому
+без них результат остается `unverified` и инструмент возвращает ошибку при
+объявленных `output_paths`. Занятый профиль или
+активная живая COM-сессия дают структурированный отказ без ожидания 120 с и
+без завершения чужих процессов; аренда профиля общая с COM-клиентом
+библиотеки.
+
+**Файловые рабочие пространства.** `FileWorkspace`/`WorkingRevision` хранят
+`origin_path`, изолированную копию `working_path`, снимок `.xprt`,
+`revision`/`content_hash` (SHA-256 содержимого и манифеста зависимостей,
+`mtime`/`size` только подсказка) и `dirty`. Снимок кэшируется по паре
+`(content_hash, revision)`; после подтвержденной публикации кэш и связанные
+представления (`project_snapshot`, `model_store`, `page_index`)
+обесцениваются, при сбое ревизия помечается `dirty`/`unknown`. Исторические
+снимки `model_store` с `bound=False` не затрагиваются. Подтвержденная
+конвертация регистрирует выход как рабочую ревизию, поэтому повторный
+`load_model(path=...)` берет кэш того же снимка без запуска процесса.
+`status` и `doctor` показывают последнюю ревизию и `live=unverified`: состояние
+на диске не выдается за живую сессию.
 
 `build_model(spec=...)` принимает Pydantic `ModelSpec`: блоки и субмодели
 импортируются текстом, верхнеуровневые провода создаются `connect` по
@@ -236,6 +293,9 @@ X-порядок, нижний канал обратных связей и от�
 переопределяется `SIMINTECH_OUTPUT_DIR`), точный путь печатает `help_text`.
 
 Ресурсы: `simintech://status`, `simintech://project/blocks`,
+`simintech://capabilities` (отчёт `simintech-capabilities/1`: режим,
+инструменты, маршруты, алиасы и старые операции; машинные формы
+`simintech://capabilities/json` и `simintech://capabilities/structure`),
 `simintech://blocks/catalog` (классы и имена параметров),
 `simintech://language/functions` и `.../<имя>` (реестр функций встроенного
 языка: имя, назначение, синтаксис, аргументы — поиск
@@ -251,6 +311,20 @@ X-порядок, нижний канал обратных связей и от�
 класса; полный дамп не выводится),
 `simintech://skills` и `simintech://skills/<имя>` (скиллы из `simintech-skill`).
 Промпты: `create_pid_model`, `create_rc_chain`.
+
+Отчёт `simintech-capabilities/1` разделяет заявленные операции и фактические
+маршруты: у каждого из 81 инструмента и его вариантов args есть backend,
+эффект, обработчик, статус `verified`/`unverified`/`unsupported`,
+доказательство, ограничения, требуемые контексты и отдельная причина
+блокировки режимом (`blocked_by_mode`). Файловые и пассивные маршруты
+подтверждены unit-тестами P01; CLI-маршруты подтверждены имитацией headless
+процесса в сценарии «диагностика -> конвертация -> Model IR -> расчет ->
+результат -> свидетельство» (P01-P05/P09 имитация), но живой запуск
+`mmain.exe` и COM-маршруты до стендовых Windows-проб P03-P05/P09/P12 честно
+остаются `unverified`. Режим `auto`
+исполняет только `verified` маршруты и не подменяет непроверенный маршрут
+COM. Запрос отчёта пассивен: пробы, COM и процессы не запускаются, а
+неизвестные величины контекста без явного запроса остаются `null`.
 
 ## Важное про параметры блоков
 
@@ -278,9 +352,31 @@ X-порядок, нижний канал обратных связей и от�
 
 | Переменная | Назначение |
 |---|---|
-| `SIMINTECH_OUTPUT_DIR` | каталог, из которого разрешено читать результаты и проекты |
+| `SIMINTECH_MCP_BACKEND` | режим исполнения: `auto` (только `verified` файловые, CLI и пассивные маршруты, COM запрещён), `cli`, `file` или переходный `com` по умолчанию |
+| `SIMINTECH_MCP_NO_COM` | `1/true/yes/on` запрещает COM и только сужает разрешения: с `auto` сохраняется строгий `auto`, с `file` - `file`, с `cli` и по умолчанию даёт `cli`; `0/false/no/off` снимает запрет; с `com` сочетание - ошибка конфигурации |
+| `SIMINTECH_MCP_COM_TIMEOUT` | предел ожидания одного COM-вызова в секундах (по умолчанию 120); положительное число |
+| `SIMINTECH_OUTPUT_DIR` | каталог, из которого разрешено читать результаты и проекты; каталог результатов CLI по умолчанию |
+| `SIMINTECH_CLI_ROOTS` | дополнительные корни записи CLI через `os.pathsep` |
+| `SIMINTECH_TXN_ROOT` | корень изолированных рабочих копий и журнала CLI (по умолчанию под `LOCALAPPDATA`/`~/.local/state`) |
+| `SIMINTECH_ARTIFACTS_DIR` | корень архивных артефактов CLI (по умолчанию рядом с корнем транзакций) |
 | `SIMINTECH_SKILLS_DIR` | каталог `skills-catalog` репозитория `simintech-skill` |
 | `SIMINTECH_MCP_LOG` | журнал вызовов: `stderr` или путь к файлу (по умолчанию выключен) |
+
+## Профиль SimInTech и параллельные серверы
+
+Профиль `%LOCALAPPDATA%\DCAD` и именованный замок
+`Local\sitECRT-com-session` общие для всех процессов. Держите один MCP-сервер
+на машину: несколько серверов, субагенты с отдельными серверами и параллельные
+COM-сессии несовместимы и получают отказ с PID владельца замка. Параллельные
+COM-вызовы внутри одного сервера запрещены: пока COM-поток занят, новый вызов
+отклоняется сразу, а не копится в очереди. `doctor(connect=False)` и `status`
+пассивно показывают владельца замка (PID, живость, `cleanup_status`) и
+устаревшие файлы. `disconnect` снимает свою сессию и процесс; после
+зависшего COM-вызова он запускает автовосстановление, а если поток не
+освобождается, сервер завершается сам, чтобы ОС освободила замок. Устаревшие
+owner/state-файлы удаляются явным `disconnect`, когда PID мёртв, а замок
+свободен. При закрытии stdin или смерти клиента watchdog завершает сервер и
+его `mmain.exe`.
 
 ## Тестирование
 

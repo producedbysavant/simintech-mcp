@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
@@ -35,6 +33,7 @@ from simintech_api.model_ir import (
 
 from .. import model_store, runtime, session
 from ..app import mcp
+from ..project_snapshot import ProjectSnapshot
 
 #: Предел объектов и проводов в ответе `inspect_submodel`. У `query_model`
 #: свой предел 200 (`MAX_QUERY_ITEMS`); субмодель на сотни объектов
@@ -216,16 +215,16 @@ def _read_prt(path: str) -> Tuple[ModelIR, List[str]]:
         except Exception:                                      # noqa: BLE001
             previous_page = None
     client = session.ensure_client()
-    root = tempfile.mkdtemp(prefix="simintech-submodel-")
-    xml = os.path.join(root, "submodel.xprt")
     opened: Optional[Project] = None
+    snapshot: Optional[ProjectSnapshot] = None
     warnings: List[str] = []
     try:
         opened = Project.open(client, path)
-        opened.save_xml(xml)
-        model = parse_xprt_file(xml)
+        snapshot = ProjectSnapshot.from_project(opened)
+        model = snapshot.model()
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        if snapshot is not None:
+            snapshot.close()
         if opened is not None:
             # Сверка id: если OpenProject вернул тот же проект (файл уже
             # открыт), закрывать его нельзя - это текущий проект сессии,

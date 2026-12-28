@@ -55,8 +55,8 @@ CORE_TOOLS = (
 #: слишком короткий или слишком общий для поиска.
 SHORT_DESCRIPTIONS = {
     "doctor": (
-        "Проверить окружение SimInTech: COM, mmain, каталог результатов, "
-        "скиллы, версии."
+        "Пассивно проверить окружение: режим, сборка, каталоги, лицензия, "
+        "известная сессия."
     ),
     "build_model": (
         "Собрать модель из ModelSpec: блоки, размеры, провода и раскладка."
@@ -156,6 +156,8 @@ _MODULE_TAGS = {
     "blocks": "blocks",
     "wires": "wires",
     "layout": "layout",
+    "apply_edits": "blocks",
+    "cli_ops": "cli",
     "check_model": "check",
     "project": "project",
     "simulation": "simulate",

@@ -184,6 +184,25 @@ async def test_current_project_snapshot_refuses_running(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_current_project_snapshot_removes_temporary_file(monkeypatch):
+    """Временный `.xprt` снимка IR убирается после разбора."""
+    saved_paths = []
+
+    class Project(_FakeProject):
+        def save_xml(self, path: str) -> None:
+            saved_paths.append(path)
+            super().save_xml(path)
+
+    monkeypatch.setattr(session, "ensure_project", lambda: Project())
+    text = _text(await mcp.call_tool(
+        "load_model", {"path": "", "sources": ["xprt"]}))
+
+    assert json.loads(text)["counts"]["objects"] == 2
+    assert saved_paths
+    assert not os.path.exists(os.path.dirname(saved_paths[0]))
+
+
+@pytest.mark.anyio
 async def test_evicted_ref_and_compare_models(monkeypatch, tmp_path):
     monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
     (tmp_path / "one.xprt").write_text(MODEL, encoding="utf-8")

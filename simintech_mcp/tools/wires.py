@@ -7,14 +7,14 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from fastmcp.exceptions import ToolError
 from simintech_api import Wire
 from simintech_api.exceptions import PortError
 from simintech_api.script_probe import OUTCOME_ABORTED
 
-from .. import runtime, session
+from .. import page_index, runtime, session
 from ..app import mcp
 from ..rules import MAX_NODE_LINES
 from .blocks import missing_block, resolve_block, resolved_name
@@ -152,6 +152,7 @@ def connect(src: str, dst: str,
             f"connect_branch(src={src_name!r}, dst={dst_name!r}, "
             f"out_index={out_index}, in_index={in_index}).")
     wire = b1.connect(b2, out_index=out_index, in_index=in_index)
+    page_index.invalidate(page)
     if not getattr(wire, "id", 0):
         # Ноль — признак «ничего не создано»: `create_block` бросает `BlockError`
         # на нулевом id. Проверка **договорная**: на SimInTech64 (2026-09-17)
@@ -184,31 +185,28 @@ def check_wire_endpoints(
     Проверка идёт до `connect`, чтобы `build_model` не создавал часть
     проводов, а потом молча сообщал «0 из N» (issue #264).
 
-    Карта блоков строится один раз через `Page.get_blocks`: поиск по имени
-    на каждый конец был бы O(блоки × концы) и упирался бы в COM-таймаут.
+    Карта блоков берётся из `PageIndex` один раз: поиск по имени на каждый
+    конец был бы O(блоки × концы) и упирался бы в COM-таймаут. Имя выигрывает
+    у числового id, как в `resolve_block`.
     """
     page = session.ensure_project().get_main_page()
-    by_token: dict[str, Any] = {}
-    for item in page.get_blocks():
-        try:
-            by_token.setdefault(item.get_name(), item)
-        except Exception:                                      # noqa: BLE001
-            pass
-        by_token.setdefault(str(item.id), item)
+    index = page_index.for_page(page)
     errors: List[str] = []
     seen: set[Tuple[str, int, bool]] = set()
     for src, out_index, dst, in_index in endpoints:
-        for name, index, output in ((src, out_index, True),
-                                    (dst, in_index, False)):
-            key = (name, index, output)
+        for name, port_index, output in ((src, out_index, True),
+                                         (dst, in_index, False)):
+            key = (name, port_index, output)
             if key in seen:
                 continue
             seen.add(key)
-            candidate = by_token.get(name)
+            candidate = index.by_name(name)
+            if candidate is None and name.isdecimal():
+                candidate = index.by_id(int(name))
             if candidate is None:
                 errors.append(f"блок {name!r} не найден на странице")
                 continue
-            error = _endpoint_error(candidate, name, index, output)
+            error = _endpoint_error(candidate, name, port_index, output)
             if error is not None:
                 errors.append(error)
     return errors
@@ -434,6 +432,7 @@ def disconnect_wire(src: str, dst: str,
     outcome, _restored = run_contour(
         _disconnect_wire_body(b1.id, out_index, b2.id, in_index),
         failed="снять линию не удалось")
+    page_index.invalidate(page)
     if outcome.kind == OUTCOME_ABORTED:
         # Реестр сессии приводится по факту перечисления страницы: тело могло
         # успеть снять линию до обрыва записи, и запись о ней — уже мёртвая.
@@ -653,6 +652,7 @@ def connect_branch(src: str, dst: str, out_index: int = 0,
     outcome, _restored = run_contour(
         _connect_branch_body(b1.id, out_index, b2.id, in_index, point_index),
         failed="создать ветвление не удалось")
+    page_index.invalidate(page)
     refuse_contour_failure(
         outcome, failed="ветвь не создана", unsure="ветвь не подтверждена",
         aborted_hint=("Ветвь могла создаться — проверьте схему (`list_wires`, "
@@ -790,6 +790,9 @@ def remove_block(block: str, with_wires: bool = False) -> str:
     outcome, _restored = run_contour(
         _remove_block_body(target.id, with_wires),
         failed="удалить блок не удалось")
+    # Контур мог удалить блок: индекс страницы до прогона уже неверен, а
+    # подтверждение удаления ниже читает страницу до конца вызова.
+    page_index.invalidate(page)
     if outcome.kind == OUTCOME_ABORTED:
         # Реестр — по факту перечисления: тело могло успеть снять линии до
         # обрыва записи, и записи о них уже мёртвые.
@@ -913,13 +916,24 @@ def list_wires() -> str:
     Подробности — README, «Ограничения», и §10.20 журнала.
     """
     page = session.ensure_project().get_main_page()
-    wires = page.get_wires()
-    if not wires:
-        return "Линий связи на странице нет"
-    blocks = len(page.get_blocks())
-    return (f"Линий связи: {len(wires)} (блоков на странице: {blocks}). "
+    try:
+        index = page_index.for_page(page)
+    except Exception:                                             # noqa: BLE001
+        # Страница без перечисления блоков: прежний прямой путь, чтобы сбой
+        # `get_wires` пришёл своим исключением, а не ошибкой скана блоков.
+        wires = page.get_wires()
+        if not wires:
+            return "Линий связи на странице нет"
+        wire_ids = [wire.id for wire in wires]
+        blocks = len(page.get_blocks())
+    else:
+        wire_ids = list(index.wire_ids())
+        if not wire_ids:
+            return "Линий связи на странице нет"
+        blocks = len(index)
+    return (f"Линий связи: {len(wire_ids)} (блоков на странице: {blocks}). "
             f"Идентификаторы: "
-            f"{', '.join(str(w.id) for w in wires[:20])}"
-            + (" …" if len(wires) > 20 else "")
+            f"{', '.join(str(wire_id) for wire_id in wire_ids[:20])}"
+            + (" …" if len(wire_ids) > 20 else "")
             + "\nКонцы линий (какие блоки соединены) через COM не читаются — "
               "известны только количество и идентификаторы.")

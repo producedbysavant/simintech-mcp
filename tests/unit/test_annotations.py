@@ -96,8 +96,10 @@ class _XmlProject:
 
     def __init__(self, xml: str):
         self._xml = xml
+        self.xml_calls = 0
 
     def save_xml(self, path: str) -> None:
+        self.xml_calls += 1
         Path(path).write_text(self._xml, encoding="utf-8")
 
 
@@ -108,9 +110,11 @@ class _NoFileProject:
         return None
 
 
-def _install(monkeypatch, xml: str) -> None:
-    monkeypatch.setattr(session, "_project", _XmlProject(xml))
+def _install(monkeypatch, xml: str) -> _XmlProject:
+    project = _XmlProject(xml)
+    monkeypatch.setattr(session, "_project", project)
     monkeypatch.setattr(session, "_client", None)
+    return project
 
 
 @pytest.mark.anyio
@@ -197,6 +201,25 @@ async def test_list_annotations_refuses_missing_snapshot(monkeypatch):
     message = await _error("list_annotations", {})
 
     assert "выгрузка проекта не создана" in message
+
+
+@pytest.mark.anyio
+async def test_list_annotations_caches_snapshot_until_mutation(monkeypatch):
+    """Серия чтений в одном поколении снимает проект один раз."""
+    project = _install(monkeypatch, XPRT_WITH_ANNOTATIONS)
+
+    first = _text(await mcp.call_tool("list_annotations", {}))
+    second = _text(await mcp.call_tool("list_annotations", {}))
+
+    assert first == second
+    assert project.xml_calls == 1
+
+    session.mark_mutated()
+    try:
+        _text(await mcp.call_tool("list_annotations", {}))
+    finally:
+        session.clear_unsaved()
+    assert project.xml_calls == 2
 
 
 def test_annotation_lines_report_truncation():

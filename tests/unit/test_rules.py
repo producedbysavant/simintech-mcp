@@ -125,3 +125,137 @@ def test_table_height_counts_positions_without_header():
     assert rules.table_positions(table, header=False) == 5
     assert rules.table_height("") is None
     assert rules.table_height("Имя сигнала\r\n") is None
+
+
+def test_read_port_counts_falls_back_to_api_without_client():
+    from simintech_api.exceptions import PortError
+
+    from simintech_mcp.tools.blocks import read_port_counts
+
+    class _Block:
+        def get_port_count(self):
+            return 5
+
+        def get_in_port_count(self):
+            return 2
+
+        def get_out_port(self, index):
+            if index < 2:
+                return object()
+            raise PortError("нет выходного порта")
+
+    assert read_port_counts(_Block()) == (2, 2)
+
+
+def test_port_exists_uses_raw_com_then_api_fallback():
+    from simintech_api.exceptions import PortError
+
+    from simintech_mcp.tools.wires import _port_exists
+
+    class _Client:
+        def call(self, method, block_id, index):
+            assert method == "GetOutPort"
+            return 11 if index == 0 else 0
+
+    class _Raw:
+        id = 4
+
+        def __init__(self):
+            self.client = _Client()
+
+        def get_out_port(self, index):
+            raise AssertionError("API-путь не должен вызываться при клиенте")
+
+    assert _port_exists(_Raw(), 0, True) is True
+    assert _port_exists(_Raw(), 1, True) is False
+
+    class _Api:
+        def get_in_port(self, index):
+            if index == 1:
+                return object()
+            raise PortError("нет входа")
+
+        def get_out_port(self, index):
+            raise PortError("нет выхода")
+
+    api = _Api()
+    assert _port_exists(api, 1, False) is True
+    assert _port_exists(api, 0, False) is False
+    assert _port_exists(api, 0, True) is False
+
+
+def test_port_count_and_endpoint_error_use_fallback():
+    from simintech_api.exceptions import PortError
+
+    from simintech_mcp.tools.wires import _endpoint_error, _port_count
+
+    class _Block:
+        def get_port_count(self):
+            return 3
+
+        def get_in_port(self, index):
+            if index < 2:
+                return object()
+            raise PortError("нет входа")
+
+        def get_out_port(self, index):
+            raise PortError("нет выхода")
+
+    block = _Block()
+    assert _port_count(block, False) == 2
+    assert _port_count(block, True) == 0
+
+    error = _endpoint_error(block, "k_0", 5, False)
+    assert error is not None
+    assert "доступно входных портов: 2" in error
+    assert "0..1" in error
+    assert "connect_ports" in error
+
+    class _Broken(_Block):
+        def get_port_count(self):
+            raise RuntimeError("счёт не читается")
+
+    assert _port_count(_Broken(), False) is None
+    unreadable = _endpoint_error(_Broken(), "k_0", 5, True)
+    assert unreadable is not None
+    assert "прочитать не удалось" in unreadable
+
+
+def test_raw_port_count_handles_variant_values_and_missing_client():
+    from simintech_mcp import port_probe
+    from simintech_mcp.tools import blocks
+
+    class _Variant:
+        def __init__(self, value):
+            self.value = value
+
+    class _Client:
+        def call(self, method, block_id, index):
+            return _Variant(index + 1 if index < 2 else 0)
+
+    class _Block:
+        id = 3
+        client = _Client()
+
+        def get_port_count(self):
+            return 5
+
+    assert port_probe.raw_port_count(_Block(), "GetInPort") == 2
+    assert blocks._raw_port_count(_Block(), "GetInPort") == 2
+
+    class _NoClient:
+        def get_port_count(self):
+            return 1
+
+    assert port_probe.raw_port_count(_NoClient(), "GetInPort") is None
+
+
+def test_wires_reexports_port_probe_helpers():
+    from simintech_mcp import port_probe
+    from simintech_mcp.tools import wire_bodies, wires
+
+    assert wires._raw_port_id is port_probe.raw_port_id
+    assert wires._port_exists is port_probe.port_exists
+    assert wires._port_count is port_probe.port_count
+    assert wires._endpoint_error is port_probe.endpoint_error
+    assert wire_bodies.raw_port_count is port_probe.raw_port_count

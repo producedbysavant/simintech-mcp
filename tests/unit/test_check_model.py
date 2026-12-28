@@ -186,6 +186,28 @@ def _install(monkeypatch, tmp_path, blocks, wires=(),
     monkeypatch.setattr(bridge, "payload", payload, raising=False)
 
 
+def test_bridge_shows_form_before_creating_script_bridge(monkeypatch):
+    """Перед снимком `.xprt` форма проекта показывается до создания моста."""
+    calls = []
+
+    class Project(_FakeProject):
+        def show_form(self) -> None:
+            calls.append("show")
+
+    class Bridge:
+        def __init__(self, client, project_id: int):
+            calls.append(("bridge", project_id))
+
+    monkeypatch.setattr(session, "ensure_client", lambda: _FakeClient())
+    monkeypatch.setattr(
+        session, "ensure_project", lambda: Project(_FakePage([], [])))
+    monkeypatch.setattr(cm, "ScriptBridge", Bridge)
+
+    cm.bridge()
+
+    assert calls == ["show", ("bridge", 7)]
+
+
 @pytest.mark.anyio
 async def test_check_reports_clean_model(monkeypatch, tmp_path):
     """Чистая модель: без наложений, подписи в рамках, порты не пусты."""

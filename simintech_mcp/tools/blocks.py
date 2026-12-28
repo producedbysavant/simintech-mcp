@@ -15,7 +15,7 @@ from fastmcp.exceptions import ToolError
 from simintech_api import Block, Page
 from simintech_api.constants import standard_block_size
 
-from .. import catalog, runtime, session
+from .. import catalog, page_index, port_probe, project_snapshot, runtime, session
 from ..app import mcp
 from ..rules import (ALGORITHM_TABLE_CLASSES, NPORT_BLOCK_WIDTH,
                      NPORT_OTHER_CLASSES, NPORT_PARAM, NPORT_SIZE_CLASSES,
@@ -348,13 +348,7 @@ def block_by_id(page: Page, block_id: int) -> Optional[Block]:
     одном блоке (сбой COM) его пропускает; сбой перечисления страницы —
     наружу, вызывающие решают сами.
     """
-    for block in page.get_blocks():
-        try:
-            if block.id == block_id:
-                return block
-        except Exception:                                     # noqa: BLE001
-            continue
-    return None
+    return page_index.for_page(page).by_id(block_id)
 
 
 def resolve_block(page: Page, token: str) -> Optional[Block]:
@@ -371,13 +365,7 @@ def resolve_block(page: Page, token: str) -> Optional[Block]:
     «①» числятся digit, но `int()` на них падает — отказ был бы про ValueError
     вместо честного «блок не найден».
     """
-    token = token.strip()
-    found = page.find_block(token)
-    if found is not None:
-        return found
-    if token.isdecimal():
-        return block_by_id(page, int(token))
-    return None
+    return page_index.for_page(page).resolve(token)
 
 
 def read_port_names(block: Block) -> Optional[List[str]]:
@@ -398,36 +386,8 @@ def read_port_names(block: Block) -> Optional[List[str]]:
 
 
 def _raw_port_count(block: Block, method: str) -> Optional[int]:
-    """Число портов через сырой COM-перебор; `None` - клиента нет.
-
-    `Block.get_in_port`/`get_out_port` на промахе зовут `BlockAfterEdit`
-    (пересоздание портов), то есть **чтение** правила высоты правила бы
-    сцену. Сырой `GetInPort`/`GetOutPort` только читает (тот же приём, что
-    у preflight проводов в `wires._raw_port_id`).
-    """
-    client = getattr(block, "client", None)
-    if client is None:
-        return None
-    try:
-        total = int(block.get_port_count())
-    except Exception:                                          # noqa: BLE001
-        return None
-    found = 0
-    for index in range(total + 1):
-        try:
-            value = client.call(method, block.id, index)
-        except Exception:                                      # noqa: BLE001
-            break
-        if hasattr(value, "value"):
-            value = value.value
-        try:
-            port_id = int(value)
-        except Exception:                                      # noqa: BLE001
-            break
-        if port_id == 0:
-            break
-        found += 1
-    return found
+    """Совместимое имя: число портов сырым COM (см. `port_probe`)."""
+    return port_probe.raw_port_count(block, method)
 
 
 def read_port_counts(block: Block) -> tuple[int, int]:
@@ -439,21 +399,11 @@ def read_port_counts(block: Block) -> tuple[int, int]:
     различается по `PortError`, а прочий сбой пробрасывается: «не читается»
     и «нет портов» здесь не одно и то же.
     """
-    from simintech_api.exceptions import PortError
-
     raw_in = _raw_port_count(block, "GetInPort")
     raw_out = _raw_port_count(block, "GetOutPort")
     if raw_in is not None and raw_out is not None:
         return raw_in, raw_out
-    in_ports = int(block.get_in_port_count())
-    out_ports = 0
-    for index in range(int(block.get_port_count()) + 1):
-        try:
-            block.get_out_port(index)
-        except PortError:
-            break
-        out_ports += 1
-    return in_ports, out_ports
+    return port_probe.read_port_counts(block)
 
 
 def resolved_name(block: Block, fallback: str) -> str:
@@ -509,21 +459,21 @@ def list_blocks(limit: int = DEFAULT_LIST_BLOCKS) -> str:
         raise ToolError(
             f"limit={limit} вне диапазона: 0 — все блоки страницы, "
             f"1…{MAX_LIST_BLOCKS} — сколько показать.")
-    blocks = session.ensure_project().get_main_page().get_blocks()
-    if not blocks:
+    index = page_index.for_page(session.ensure_project().get_main_page())
+    entries = index.entries
+    if not entries:
         return "Блоков на странице нет"
-    shown = blocks if limit == 0 else blocks[:limit]
+    shown = entries if limit == 0 else entries[:limit]
     lines: list[str] = []
-    for b in shown:
-        try:
-            nm = b.get_name()
-        except Exception:
-            nm = ""
-        lines.append(f"  {nm or '(без имени)'} [{b.class_name}] (id={b.id})")
+    for entry in shown:
+        nm = entry.name if entry.name_ok else ""
+        bid = entry.block_id if entry.block_id is not None else "?"
+        lines.append(f"  {nm or '(без имени)'} [{entry.class_name}] "
+                     f"(id={bid})")
     more = ""
-    if len(shown) < len(blocks):
-        rest = len(blocks) - len(shown)
-        more = (f"\n  ... и ещё {rest} (всего {len(blocks)}; "
+    if len(shown) < len(entries):
+        rest = len(entries) - len(shown)
+        more = (f"\n  ... и ещё {rest} (всего {len(entries)}; "
                 f"показать все — `limit=0`)")
     return "Блоки:\n" + "\n".join(lines) + more
 
@@ -555,7 +505,10 @@ def get_block_params(block: str) -> str:
             `list_blocks`) — или его числовой id; переименование через COM
             недоступно.
     """
-    page = session.ensure_project().get_main_page()
+    project = session.ensure_project()
+    if callable(getattr(project, "save_xml", None)):
+        return _get_block_params_snapshot(project, block)
+    page = project.get_main_page()
     target = resolve_block(page, block)
     if target is None:
         return missing_block(block)
@@ -564,7 +517,12 @@ def get_block_params(block: str) -> str:
         class_name = target.class_name
     except Exception as exc:
         return f"ERROR: {exc}"
+    return _format_block_params(block, class_name, props)
 
+
+def _format_block_params(block: str, class_name: str,
+                         props: Dict[str, str]) -> str:
+    """Текст ответа `get_block_params` для готовых свойств и класса."""
     # Ветка решается по каталогу, а не по пустоте `props`: у класса вне каталога
     # `props_for` отдаёт общие свойства, и `Name` читается всегда — то есть
     # непустой ответ ничего не говорит о покрытии класса, а пустой у класса ИЗ
@@ -582,6 +540,43 @@ def get_block_params(block: str) -> str:
     lines = [f"  {k} = {v}" for k, v in sorted(props.items())]
     lines += [f"  {note}" for note in notes]
     return f"Блок '{block}' [{class_name}]:\n" + "\n".join(lines)
+
+
+def _get_block_params_snapshot(project: Any, block: str) -> str:
+    """`get_block_params` по снимку: один SaveProjectXML вместо P COM-чтений.
+
+    Снимок не несёт COM id, поэтому для числового токена id переводится в
+    имя через `PageIndex` (один скан страницы), а неоднозначное имя пары
+    памяти различается классом найденного блока. Для имени страница не
+    перечисляется вовсе.
+    """
+    token = block.strip()
+    snapshot = project_snapshot.snapshot_for_project(project)
+    obj = snapshot.find_block(token) if token else None
+    if obj is None and token.isdecimal():
+        page = project.get_main_page()
+        index = page_index.for_page(page)
+        target = index.resolve(token)
+        if target is not None:
+            name = index.name_of(target)
+            cls = index.class_of(target)
+            matches = snapshot.blocks_named(name)
+            narrowed = [item for item in matches if item.class_name == cls]
+            if narrowed:
+                obj = narrowed[0]
+            elif matches:
+                obj = matches[0]
+    if obj is None:
+        return missing_block(block)
+    try:
+        class_name = obj.class_name
+        props = project_snapshot.snapshot_block_params(
+            snapshot, obj.name, class_name=class_name)
+    except Exception as exc:
+        if isinstance(exc, project_snapshot.SnapshotParityError):
+            raise
+        return f"ERROR: {exc}"
+    return _format_block_params(block, class_name, props)
 
 
 @mcp.tool(title="Записать параметр блока", annotations={"readOnlyHint": False})

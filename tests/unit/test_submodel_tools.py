@@ -214,6 +214,17 @@ async def test_inspect_file_requires_absolute_path(tmp_path):
     assert "абсолютный" in str(exc.value)
 
 
+@pytest.mark.anyio
+async def test_inspect_unknown_extension_refused_before_read(tmp_path):
+    """Неподдерживаемое расширение отвергается до чтения файла и COM."""
+    target = tmp_path / "sub.txt"
+    target.write_text("not a model", encoding="utf-8")
+    with pytest.raises(Exception) as exc:
+        await mcp.call_tool("inspect_submodel", {"path": str(target)})
+    text = str(exc.value)
+    assert "ожидается .prt, .xprt или .xml" in text
+
+
 def _external_with_file(tmp_path, monkeypatch):
     """Внешняя субмодель, чей файл существует в подставной поставке."""
     target = tmp_path / "bin" / "include_mvtu" / "ecd" / "ist" / "x.prt"
@@ -222,6 +233,48 @@ def _external_with_file(tmp_path, monkeypatch):
     monkeypatch.setenv("SIMINTECH_PATH", str(tmp_path))
     monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
     (tmp_path / "m.xprt").write_text(EXTERNAL, encoding="utf-8")
+
+
+EXTERNAL_XPRT = EXTERNAL.replace("x.prt", "x.xprt")
+
+
+@pytest.mark.anyio
+async def test_external_xprt_submodel_reads_without_com_and_routes_file(
+        monkeypatch, tmp_path):
+    from simintech_mcp import route_manifest as rm
+    from simintech_mcp import session
+
+    library = tmp_path / "bin" / "include_mvtu" / "ecd" / "ist" / "x.xprt"
+    library.parent.mkdir(parents=True)
+    library.write_text(INNER_PAGE, encoding="utf-8")
+    monkeypatch.setenv("SIMINTECH_PATH", str(tmp_path))
+    monkeypatch.setenv("SIMINTECH_OUTPUT_DIR", str(tmp_path))
+    (tmp_path / "m.xprt").write_text(EXTERNAL_XPRT, encoding="utf-8")
+
+    def forbidden_com():
+        raise AssertionError("COM не должен вызываться для .xprt")
+
+    monkeypatch.setattr(session, "ensure_client", forbidden_com)
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "opened_from", lambda: None)
+    loaded = json.loads(_text(await mcp.call_tool(
+        "load_model", {"path": "m.xprt"})))
+    variant = rm.resolve_variant(
+        "inspect_submodel",
+        kwargs={"model_ref": loaded["model_ref"], "address": "main::U"})
+    assert variant is not None
+    assert variant.id == "inspect_submodel:file_xprt"
+    assert variant.backend == "file_only"
+    assert variant.status == "verified"
+
+    via_ref = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel",
+        {"model_ref": loaded["model_ref"], "address": "main::U"})))
+    via_path = json.loads(_text(await mcp.call_tool(
+        "inspect_submodel", {"path": str(library)})))
+    assert via_ref["source"] == "library"
+    assert via_ref["objects"] == via_path["objects"]
+    assert via_ref["wires"] == via_path["wires"]
 
 
 @pytest.mark.anyio
@@ -258,3 +311,47 @@ async def test_library_view_refuses_for_template_project(
             "inspect_submodel",
             {"model_ref": loaded["model_ref"], "address": "main::U"})
     assert "из шаблона" in str(exc.value)
+
+
+def test_read_prt_takes_snapshot_and_cleans_up(monkeypatch, tmp_path):
+    """`.prt` снимается через ProjectSnapshot, временный файл убирается."""
+    from simintech_mcp import session
+    from simintech_mcp.tools import submodel
+
+    target = tmp_path / "x.prt"
+    target.write_bytes(b"prt")
+    saved = []
+
+    class Opened:
+        id = 99
+
+        def __init__(self):
+            self.closed = False
+
+        def save_xml(self, path):
+            saved.append(path)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(INNER_PAGE)
+
+        def close(self):
+            self.closed = True
+
+    opened = Opened()
+
+    class FakeProject:
+        @staticmethod
+        def open(client, path):
+            return opened
+
+    monkeypatch.setattr(submodel, "Project", FakeProject)
+    monkeypatch.setattr(session, "ensure_client", lambda: object())
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "opened_from", lambda: None)
+
+    model, warnings = submodel._read_prt(str(target))
+
+    assert model.objects
+    assert warnings == []
+    assert opened.closed
+    assert saved
+    assert not os.path.exists(os.path.dirname(saved[0]))
