@@ -365,16 +365,6 @@ def _cleanup_own_profile_files() -> None:
         pass
 
 
-def _active_call_info() -> Optional[_ActiveCall]:
-    global _active_call
-    with _STUCK_LOCK:
-        active = _active_call
-        if active is not None and active.future.done():
-            _active_call = None
-            return None
-        return active
-
-
 def _finish_active_call(future: "Future[Any]") -> None:
     global _active_call
     with _STUCK_LOCK:
@@ -717,13 +707,12 @@ def _force_rescue() -> str:
             + lock_note)
 
 
-def _remember_stuck(tool: str, future: "Future[Any]") -> None:
-    """Запомнить зависший вызов (future уже завершился — не запоминать)."""
+def _reinstate_stuck(stuck: _StuckCall, future: "Future[Any]") -> None:
+    """Вернуть запись зависшего вызова, если future ещё не завершился."""
     global _stuck_call
-    if future.done():
-        return
     with _STUCK_LOCK:
-        _stuck_call = _StuckCall(tool=tool, at=time.monotonic(), future=future)
+        if not future.done() and _stuck_call is None:
+            _stuck_call = stuck
 
 
 def _call_guarded(fn: Callable[..., Any], args: Tuple[Any, ...],
@@ -1034,9 +1023,7 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
             except Exception as rescue_exc:                    # noqa: BLE001
                 recovery = (f"сбой автовосстановления: "
                             f"{type(rescue_exc).__name__}")
-            with _STUCK_LOCK:
-                if not future.done() and _stuck_call is None:
-                    _stuck_call = stuck
+            _reinstate_stuck(stuck, future)
             state = _mmain_state()
             tail = f" {state}" if state else ""
             recovery_note = (

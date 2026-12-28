@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from simintech_api.headless import profile as profile_mod
 
@@ -83,7 +83,9 @@ def _probe_mutex() -> Optional[bool]:
 def lock_diagnostics() -> Dict[str, Any]:
     """Пассивная сводка владельца замка профиля и устаревших файлов."""
     info = profile_mod.read_owner_state()
-    state = info.get("state") or {}
+    raw_state: Any = info.get("state")
+    state: Dict[str, Any] = (
+        cast(Dict[str, Any], raw_state) if isinstance(raw_state, dict) else {})
     owner_exists = os.path.exists(profile_mod.OWNER_FILE)
     state_exists = os.path.exists(profile_mod.STATE_FILE)
     pid = info.get("holder_pid")
@@ -243,5 +245,6 @@ def _read_state_pid(path: str) -> Optional[int]:
         return None
     if not isinstance(data, dict):
         return None
-    pid = data.get("pid")
+    mapping = cast(Dict[str, Any], data)
+    pid = mapping.get("pid")
     return int(pid) if isinstance(pid, int) else None

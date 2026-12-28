@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Optional
+from typing import Any, Dict, Optional, cast
 
 from fastmcp.exceptions import ToolError
 from simintech_api import Project
@@ -119,7 +119,10 @@ def status() -> str:
         lines.append(f"COM-сессия небезопасна: {state['degraded']}")
     if state["lock_held"]:
         lines.append("Замок COM-сессии удерживается этим процессом")
-    lock_info = state.get("profile_lock") or {}
+    raw_lock_info: Any = state.get("profile_lock")
+    lock_info: Dict[str, Any] = (
+        cast(Dict[str, Any], raw_lock_info)
+        if isinstance(raw_lock_info, dict) else {})
     if lock_info:
         from .. import profile_diag
 
