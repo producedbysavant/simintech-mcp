@@ -1186,6 +1186,29 @@ def test_status_names_ownership(monkeypatch):
     assert "пассивно" in text
 
 
+def test_status_reports_foreign_profile_lock(monkeypatch):
+    """status видит замок профиля, даже когда своей сессии нет."""
+    from simintech_mcp import profile_diag
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(session, "_client", None)
+    monkeypatch.setattr(session, "_project", None)
+    monkeypatch.setattr(profile_diag, "lock_diagnostics", lambda: {
+        "mutex_held": True, "stale_files": False, "owner_pid": 4242,
+        "owner_kind": "com", "owner_opid": "", "acquired_at": 1.0,
+        "cleanup_status": "active", "cleanup_error": None,
+        "owner_alive": True, "owner_file_exists": True,
+        "state_file_exists": True, "holder": "foreign",
+    })
+
+    text = project_tools.status()
+
+    assert "Активной сессии нет" in text
+    assert "Замок профиля: занят другим живым процессом" in text
+    assert "PID=4242" in text
+    assert "cleanup_status=active" in text
+
+
 # ─── Фатальный CloseProject при переключении ─────────────────────
 
 

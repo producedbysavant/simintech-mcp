@@ -787,6 +787,52 @@ def test_disconnect_repeat_is_safe(monkeypatch):
     assert events == ["clear:False", "shutdown"]
 
 
+def test_disconnect_cleans_stale_profile_files(monkeypatch):
+    _set_env(monkeypatch, backend="com")
+    from simintech_mcp import profile_diag
+
+    monkeypatch.setattr(session, "current_client", lambda: None)
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "current_pack", lambda: None)
+    monkeypatch.setattr(profile_diag, "lock_diagnostics", lambda: {
+        "mutex_held": False, "stale_files": True, "owner_pid": 99999,
+        "owner_alive": False, "cleanup_status": "active",
+        "owner_file_exists": True, "state_file_exists": True,
+    })
+    monkeypatch.setattr(
+        profile_diag, "cleanup_stale_profile_files",
+        lambda: ("sitECRT-com-session.owner",
+                 "sitECRT-com-session.state.json"))
+
+    text = project_tools.disconnect()
+
+    assert "устаревшие файлы замка профиля" in text
+    assert "sitECRT-com-session.owner" in text
+
+
+def test_doctor_reports_foreign_profile_lock(monkeypatch):
+    _set_env(monkeypatch, backend="com")
+    from simintech_mcp import profile_diag
+
+    monkeypatch.setattr(session, "current_client", lambda: None)
+    monkeypatch.setattr(session, "current_project", lambda: None)
+    monkeypatch.setattr(session, "current_pack", lambda: None)
+    monkeypatch.setattr(profile_diag, "lock_diagnostics", lambda: {
+        "mutex_held": True, "stale_files": False, "owner_pid": 4242,
+        "owner_kind": "com", "owner_opid": "", "acquired_at": 1.0,
+        "cleanup_status": "active", "cleanup_error": None,
+        "owner_alive": True, "owner_file_exists": True,
+        "state_file_exists": True, "holder": "foreign",
+    })
+
+    text = workflows.doctor()
+
+    assert "[WARN] profile" in text
+    assert "PID=4242" in text
+    assert "занят другим живым процессом" in text
+    assert "чужой процесс не тронут" in text.lower()
+
+
 def test_doctor_installation_not_verified_without_launch(monkeypatch):
     _set_env(monkeypatch, backend="cli")
     guard = _Guard(monkeypatch).install()

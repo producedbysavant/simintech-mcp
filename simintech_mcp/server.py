@@ -44,9 +44,12 @@ def main() -> None:
     # должен остановить запуск до транспорта и до любого COM-вызова.
     execution.validate_configuration()
     stdio.isolate_stdout()
+    watchdog_stop = runtime.start_stdio_watchdog()
     try:
         mcp.run(transport="stdio")
     finally:
+        if watchdog_stop is not None:
+            watchdog_stop.set()
         runtime.shutdown_server()
 
 

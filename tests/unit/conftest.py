@@ -104,3 +104,31 @@ def _isolate_cli_headless(tmp_path, tmp_path_factory, monkeypatch):
     profile_mod._process_owner = previous_owner
     cli_engine._CONFIG_OVERRIDES.clear()
     cli_engine._CONFIG_OVERRIDES.update(previous_overrides)
+
+
+@pytest.fixture(autouse=True)
+def _disable_rescue_process_exit(monkeypatch, tmp_path):
+    """Фоновый выход сервера после rescue не должен завершать pytest."""
+    from simintech_mcp import profile_diag, runtime
+    from simintech_api.headless import profile as profile_mod
+
+    monkeypatch.setattr(runtime, "_rescue_exit_enabled", False)
+    monkeypatch.setattr(runtime, "_rescue_exit_scheduled", False)
+    # Диагностика замка в тестах не должна читать или удалять реальные
+    # %TEMP%-файлы работающего сервера.
+    lock_root = tmp_path / "profile-lock"
+    monkeypatch.setattr(
+        profile_mod, "OWNER_FILE", str(lock_root.with_suffix(".owner")))
+    monkeypatch.setattr(
+        profile_mod, "STATE_FILE", str(lock_root.with_suffix(".state.json")))
+    monkeypatch.setattr(profile_diag, "_probe_mutex", lambda: False)
+    monkeypatch.setattr(profile_diag, "_pid_alive", lambda pid: None)
+    yield
+    active = runtime._active_call
+    if active is not None:
+        try:
+            active.future.result(timeout=2.0)
+        except Exception:                                  # noqa: BLE001
+            pass
+    runtime._active_call = None
+    runtime._stuck_call = None

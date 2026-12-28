@@ -235,7 +235,16 @@ def session_snapshot() -> Dict[str, Any]:
         "unsaved": bool(unsaved),
         "degraded": degraded,
         "lock_held": held,
+        "profile_lock": _profile_lock_diagnostics(),
     }
+
+
+def _profile_lock_diagnostics() -> Dict[str, Any]:
+    try:
+        from .. import profile_diag
+        return profile_diag.lock_diagnostics()
+    except Exception:                                          # noqa: BLE001
+        return {}
 
 
 __all__ = [

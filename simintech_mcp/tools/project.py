@@ -119,6 +119,13 @@ def status() -> str:
         lines.append(f"COM-сессия небезопасна: {state['degraded']}")
     if state["lock_held"]:
         lines.append("Замок COM-сессии удерживается этим процессом")
+    lock_info = state.get("profile_lock") or {}
+    if lock_info:
+        from .. import profile_diag
+
+        lines.append(
+            "Замок профиля: "
+            + profile_diag.format_lock_status(lock_info))
     workspace = execution.workspace_snapshot().get("latest")
     if workspace:
         lines.append(
@@ -183,11 +190,33 @@ def disconnect() -> str:
     session.clear_com_degraded()
     if (session.current_client() is None and session.current_project() is None
             and session.current_pack() is None):
+        from .. import profile_diag
+
+        lock_info = profile_diag.lock_diagnostics()
+        if lock_info.get("stale_files"):
+            removed = profile_diag.cleanup_stale_profile_files()
+            if removed:
+                return (
+                    "Соединения не было; удалены устаревшие файлы замка "
+                    "профиля: " + ", ".join(removed)
+                    + ". Замок профиля свободен.")
         if session.profile_lock_held():
-            return ("Без изменений: соединения не было - сбрасывать нечего. "
-                    "Замок COM-сессии остаётся за этим процессом: очистка "
-                    "ранее не подтверждена, новый запуск заблокирован до "
-                    "завершения своего процесса по PID.")
+            return (
+                "Без изменений: соединения не было - сбрасывать нечего. "
+                "Замок COM-сессии остаётся за этим процессом: очистка "
+                "ранее не подтверждена, новый запуск заблокирован до "
+                "завершения своего процесса по PID.")
+        if lock_info.get("mutex_held") is True:
+            return (
+                "Без изменений: соединения в этом процессе не было - "
+                "сбрасывать нечего. Замок профиля "
+                + profile_diag.format_lock_status(lock_info)
+                + ". Чужой процесс и его файлы не тронуты.")
+        if lock_info.get("owner_file_exists") or lock_info.get(
+                "state_file_exists"):
+            return (
+                "Без изменений: соединения не было. Замок профиля: "
+                + profile_diag.format_lock_status(lock_info))
         return "Без изменений: соединения не было — сбрасывать нечего"
     project = session.current_project()
     label = session.project_label()

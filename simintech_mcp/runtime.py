@@ -146,13 +146,101 @@ def shutdown_server() -> None:
             except Exception:                              # noqa: BLE001
                 pass
     _COM_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    _cleanup_own_profile_files()
     _exit_process(0)
 
 
 #: Предел ожидания ответа COM-вызова. Без него подвисание COM останавливает
 #: сервер целиком: транспорт перестаёт отвечать, и клиент не получает даже
-#: отказа.
+#: отказа. Переопределяется переменной SIMINTECH_MCP_COM_TIMEOUT (секунды).
 COM_CALL_TIMEOUT = 120.0
+
+#: Как часто watchdog проверяет закрытие stdin со стороны клиента.
+STDIO_WATCHDOG_INTERVAL = 1.0
+
+
+def _watchdog_loop(
+    peek: Callable[[], bool],
+    on_close: Callable[[], None],
+    stop_event: threading.Event,
+    interval: float,
+) -> None:
+    """Периодически проверять закрытие stdin и один раз вызвать on_close."""
+    while not stop_event.wait(max(0.01, float(interval))):
+        try:
+            closed = bool(peek())
+        except Exception:                                  # noqa: BLE001
+            closed = False
+        if not closed:
+            continue
+        try:
+            on_close()
+        except Exception:                                  # noqa: BLE001
+            _exit_process(0)
+        return
+
+
+def _stdin_peer_closed() -> bool:
+    """Закрыт ли stdin-канал со стороны клиента (Windows named pipe)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        import msvcrt
+
+        stream = sys.stdin
+        if stream is None:
+            return True
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.PeekNamedPipe.restype = ctypes.c_int
+        kernel32.PeekNamedPipe.argtypes = (
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+        available = ctypes.c_uint32(0)
+        ok = kernel32.PeekNamedPipe(
+            handle, None, 0, None, ctypes.byref(available), None)
+        if ok:
+            return False
+        error = ctypes.get_last_error()
+        # ERROR_BROKEN_PIPE (109), ERROR_NO_DATA/NO_PROCESS_ON_OTHER_END
+        # (232/233): клиент закрыл свой конец канала.
+        return error in (109, 232, 233)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def start_stdio_watchdog(
+    *, interval: float = STDIO_WATCHDOG_INTERVAL,
+    on_close: Optional[Callable[[], None]] = None,
+) -> Optional[threading.Event]:
+    """Следить за stdin в отдельном потоке, пока сервер жив.
+
+    Нужен на случай, когда единственный рабочий поток или цикл событий
+    заблокирован COM-вызовом: обычный транспорт не успевает заметить EOF, и
+    процесс сервера остаётся сиротой вместе с mmain.exe и замком профиля.
+    При закрытии канала выполняется shutdown_server (или переданный
+    обработчик), который освобождает аренду и завершает процесс.
+    """
+    if sys.platform != "win32":
+        return None
+    stop_event = threading.Event()
+
+    def close_handler() -> None:
+        if on_close is not None:
+            on_close()
+        else:
+            shutdown_server()
+
+    thread = threading.Thread(
+        target=_watchdog_loop,
+        args=(_stdin_peer_closed, close_handler, stop_event, interval),
+        name="simintech-stdio-watchdog",
+        daemon=True,
+    )
+    thread.start()
+    return stop_event
+
 
 #: Префикс, которым инструменты исторически помечали отказ в тексте ответа.
 ERROR_PREFIX = "ERROR:"
@@ -222,13 +310,122 @@ class _StuckCall(NamedTuple):
     tool: str
     at: float
     future: "Future[Any]"
+    timeout: float = COM_CALL_TIMEOUT
+
+
+class _ActiveCall(NamedTuple):
+    """COM-вызов, который сейчас исполняется в единственном COM-потоке."""
+
+    tool: str
+    at: float
+    future: "Future[Any]"
 
 
 #: Текущий зависший вызов (последний, чей таймаут сработал). Снимается, когда
 #: его future всё-таки завершился: следующий вызов увидит `done()` и пойдёт
 #: как обычно.
 _stuck_call: "Optional[_StuckCall]" = None
-_STUCK_LOCK = threading.Lock()
+_active_call: "Optional[_ActiveCall]" = None
+_STUCK_LOCK = threading.RLock()
+
+#: Переменная окружения: предел ожидания одного COM-вызова, секунды.
+COM_TIMEOUT_ENV = "SIMINTECH_MCP_COM_TIMEOUT"
+
+#: Сколько ждать после спасательного disconnect, прежде чем завершить сам
+#: сервер, если COM-поток так и не освободился. ОС при выходе процесса
+#: освобождает именованный мьютекс и закрывает Job собственного mmain.
+RESCUE_EXIT_GRACE = 2.0
+_rescue_exit_enabled = True
+_rescue_exit_scheduled = False
+
+
+def com_call_timeout() -> float:
+    """Предел ожидания COM-вызова: COM_CALL_TIMEOUT или env-переменная."""
+    raw = (os.environ.get(COM_TIMEOUT_ENV) or "").strip().replace(",", ".")
+    if not raw:
+        return float(COM_CALL_TIMEOUT)
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ToolError(
+            f"{COM_TIMEOUT_ENV}={raw!r}: ожидается положительное число "
+            "секунд") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ToolError(
+            f"{COM_TIMEOUT_ENV}={raw!r}: ожидается положительное число "
+            "секунд")
+    return value
+
+
+def _cleanup_own_profile_files() -> None:
+    try:
+        from . import profile_diag
+        profile_diag.cleanup_own_profile_files()
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
+def _active_call_info() -> Optional[_ActiveCall]:
+    global _active_call
+    with _STUCK_LOCK:
+        active = _active_call
+        if active is not None and active.future.done():
+            _active_call = None
+            return None
+        return active
+
+
+def _finish_active_call(future: "Future[Any]") -> None:
+    global _active_call
+    with _STUCK_LOCK:
+        active = _active_call
+        if active is not None and active.future is future:
+            _active_call = None
+
+
+def _schedule_rescue_exit(
+        future: Optional["Future[Any]"] = None) -> None:
+    """Завершить сервер, если после disconnect COM-поток так и не ожил.
+
+    Мьютекс Windows принадлежит потоку-владельцу; если COM-вызов завис
+    навсегда, освободить его из другого потока нельзя. Выход процесса
+    освобождает мьютекс силами ОС; перед выходом удаляются только
+    диагностические файлы своего PID. Если future успел завершиться и
+    аренда уже отпущена, сервер продолжает работу.
+    """
+    global _rescue_exit_scheduled
+    if not _rescue_exit_enabled:
+        return
+    with _STUCK_LOCK:
+        if _rescue_exit_scheduled:
+            return
+        _rescue_exit_scheduled = True
+
+    def _finalize() -> None:
+        global _rescue_exit_scheduled
+        try:
+            still_stuck = future is not None and not future.done()
+            own_lock = False
+            try:
+                from . import profile_diag
+                info = profile_diag.lock_diagnostics()
+                own_lock = (
+                    info.get("owner_pid") == os.getpid()
+                    and (info.get("mutex_held") is True
+                         or bool(info.get("owner_file_exists"))
+                         or bool(info.get("state_file_exists"))))
+            except Exception:                              # noqa: BLE001
+                own_lock = False
+            if still_stuck or own_lock:
+                _cleanup_own_profile_files()
+                _exit_process(0)
+        finally:
+            with _STUCK_LOCK:
+                _rescue_exit_scheduled = False
+
+    timer = threading.Timer(RESCUE_EXIT_GRACE, _finalize)
+    timer.daemon = True
+    timer.start()
 
 
 def _mmain_state() -> str:
@@ -281,11 +478,20 @@ def _stuck_gate(tool: str, *, rescue: bool) -> "Optional[str]":
     state = _mmain_state()
     tail = f" {state}" if state else ""
     return (f"COM-поток занят: вызов `{stuck.tool}` не ответил за "
-            f"{COM_CALL_TIMEOUT:.0f} с (висит уже {waited:.0f} с) — mmain не "
-            f"отвечает.{tail} Перезапустите mmain.exe, вызовите `disconnect` "
-            f"и повторите: до этого `{tool}` и другие вызовы отказывают "
-            f"сразу, 120-с очередь не копится (`disconnect` исключён — он "
-            f"выполнится, когда поток освободится).")
+            f"{stuck.timeout:g} с (висит уже {waited:.0f} с): mmain не "
+            f"отвечает.{tail} Вызовите `disconnect` и повторите: до этого "
+            f"`{tool}` и другие вызовы отказывают сразу, очередь "
+            f"тайм-аутов не копится (`disconnect` исключён: он выполнится "
+            f"сразу как спасательный).")
+
+
+def _busy_active_error(tool: str, active: _ActiveCall) -> str:
+    waited = max(0.0, time.monotonic() - active.at)
+    return (
+        f"COM-поток уже занят вызовом `{active.tool}` (идёт {waited:.1f} с): "
+        f"параллельные COM-вызовы запрещены, `{tool}` не поставлен в "
+        f"очередь. Дождитесь завершения текущего вызова или вызовите "
+        f"`disconnect`.")
 
 
 def _degraded_gate(rescue: bool) -> "Optional[str]":
@@ -457,6 +663,7 @@ def _force_rescue() -> str:
             stuck_future.add_done_callback(_cleanup_after_stuck)
         except Exception:                                      # noqa: BLE001
             pass
+    _schedule_rescue_exit(stuck_future)
     _stuck_call = None
     lock_note = ""
     try:
@@ -470,6 +677,14 @@ def _force_rescue() -> str:
                 "потока нельзя. Другой клиент подключится после завершения "
                 "зависшего вызова или выхода процесса MCP; файл владельца "
                 "называет PID.")
+            try:
+                from . import profile_diag
+                lock_note += (
+                    " Замок профиля: "
+                    + profile_diag.format_lock_status(
+                        profile_diag.lock_diagnostics()) + ".")
+            except Exception:                              # noqa: BLE001
+                pass
     except Exception:                                          # noqa: BLE001
         pass
     return ("COM-поток занят зависшим вызовом: спасательный путь выполнен "
@@ -729,6 +944,7 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
                                  preflight=preflight)
 
     def invoke(*args: Any, **kwargs: Any) -> Any:
+        global _active_call, _stuck_call
         plan = execution.enforce_tool_route(
             fn.__name__, args, kwargs,
             default_kind=execution.RouteKind.COM)
@@ -741,6 +957,7 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
             if mutates_project:
                 result = _append_mutation_note(result)
             return result
+        timeout = com_call_timeout()
         refusal = _stuck_gate(fn.__name__, rescue=rescue)
         if refusal is None:
             refusal = _degraded_gate(rescue=rescue)
@@ -753,24 +970,60 @@ def com_threaded(fn: Callable[..., Any] | None = None, *,
         if preflight is not None:
             # Проверка идёт в вызывающем потоке, а не в единственном
             # COM-потоке: медленный `isdir`/`access` не должен занимать его и
-            # попадать под 120-с таймаут вместе с последующими вызовами.
+            # попадать под таймаут вместе с последующими вызовами.
             _call_guarded(preflight, args, kwargs)
-        future = _COM_EXECUTOR.submit(_call_guarded, fn, args, kwargs)
+        future: Optional["Future[Any]"] = None
+        busy: Optional[_ActiveCall] = None
+        busy_rescue = False
+        with _STUCK_LOCK:
+            active = _active_call
+            if active is not None and active.future.done():
+                _active_call = None
+                active = None
+            if active is not None:
+                if rescue:
+                    busy_rescue = True
+                else:
+                    busy = active
+            else:
+                future = _COM_EXECUTOR.submit(
+                    _call_guarded, fn, args, kwargs)
+                _active_call = _ActiveCall(
+                    fn.__name__, time.monotonic(), future)
+        if busy_rescue:
+            return _force_rescue()
+        if busy is not None:
+            raise ToolError(_busy_active_error(fn.__name__, busy))
+        assert future is not None
+        future.add_done_callback(_finish_active_call)
         try:
-            result = future.result(timeout=COM_CALL_TIMEOUT)
+            result = future.result(timeout=timeout)
         except FutureTimeout as exc:
-            _remember_stuck(fn.__name__, future)
+            stuck = _StuckCall(
+                fn.__name__, time.monotonic(), future, timeout)
+            with _STUCK_LOCK:
+                _stuck_call = stuck
+            recovery = ""
+            try:
+                recovery = _force_rescue()
+            except Exception as rescue_exc:                    # noqa: BLE001
+                recovery = (f"сбой автовосстановления: "
+                            f"{type(rescue_exc).__name__}")
+            with _STUCK_LOCK:
+                if not future.done() and _stuck_call is None:
+                    _stuck_call = stuck
             state = _mmain_state()
             tail = f" {state}" if state else ""
+            recovery_note = (
+                f" Автовосстановление: {recovery.strip()}"
+                if recovery.strip() else "")
             raise ToolError(
-                f"COM-вызов не ответил за {COM_CALL_TIMEOUT:.0f} с: SimInTech "
-                f"занят или завис.{tail} Перезапустите mmain.exe, затем "
-                f"вызовите `disconnect` (он сбросит мёртвое соединение и "
-                f"текущий проект) и повторите: без `disconnect` повтор "
-                f"подхватил бы тот же нерабочий COM-прокси, и отказывали бы "
-                f"все COM-инструменты, а не только этот. Если вызов не "
-                f"вернулся вовсе, следующие будут отказывать сразу — очередь "
-                f"120-с таймаутов не копится (`disconnect` исключён)."
+                f"COM-вызов не ответил за {timeout:g} с: SimInTech "
+                f"занят или завис.{tail}{recovery_note} Вызовите "
+                f"`disconnect`, если сессия ещё не сброшена, и повторите: "
+                f"без сброса повтор подхватил бы тот же нерабочий "
+                f"COM-прокси. Следующие вызовы до освобождения COM-потока "
+                f"отказывают сразу: очередь тайм-аутов не копится."
             ) from exc
         if mutates_project:
             result = _append_mutation_note(result)

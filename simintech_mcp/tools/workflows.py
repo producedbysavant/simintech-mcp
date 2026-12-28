@@ -313,6 +313,10 @@ def doctor(connect: bool = False) -> str:
     add("license", "WARN",
         "лицензия не проверена: без запуска SimInTech")
 
+    from .. import profile_diag
+
+    lock_info = profile_diag.lock_diagnostics()
+    lock_text = profile_diag.format_lock_status(lock_info)
     if client is not None:
         pid = getattr(client, "session_pid", None)
         ownership = getattr(
@@ -320,12 +324,20 @@ def doctor(connect: bool = False) -> str:
             getattr(client, "ownership", None))
         add("profile", "OK",
             f"живая сессия есть: PID={pid}, ownership={ownership}, "
-            f"connected={getattr(client, 'connected', None)}; опрошено "
-            f"пассивно")
+            f"connected={getattr(client, 'connected', None)}; замок "
+            f"профиля: {lock_text}; опрошено пассивно")
+    elif lock_info.get("mutex_held") is True:
+        add("profile", "WARN",
+            f"активной живой сессии в этом процессе нет, но замок профиля "
+            f"{lock_text}; новый COM-запуск будет отвергнут до его "
+            f"освобождения. Чужой процесс не тронут.")
+    elif lock_info.get("stale_files"):
+        add("profile", "WARN",
+            f"активной живой сессии нет; {lock_text}; очистить устаревшие "
+            f"файлы можно явным `disconnect`")
     else:
         add("profile", "WARN",
-            "активной живой сессии нет; профиль не проверялся без запуска "
-            "SimInTech")
+            f"активной живой сессии нет; замок профиля: {lock_text}")
 
     workspace = execution.workspace_snapshot().get("latest")
     if workspace:
