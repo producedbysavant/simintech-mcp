@@ -1,4 +1,4 @@
-"""Реестр маршрутов 81 инструмента, честный отчёт возможностей и алиасы."""
+"""Реестр маршрутов 86 инструментов, честный отчёт возможностей и алиасы."""
 
 from __future__ import annotations
 
@@ -92,13 +92,13 @@ EXTERNAL_SUBMODEL_XPRT = (
 
 
 @pytest.mark.anyio
-async def test_manifest_covers_all_81_registered_tools():
+async def test_manifest_covers_all_86_registered_tools():
     tools = await all_tools()
     registered = {tool.name for tool in tools}
-    assert len(registered) == 81
+    assert len(registered) == 86
     assert set(rm.TOOL_ROUTES) == registered
     assert set(rm.tool_names()) == registered
-    assert len(rm.TOOL_ROUTES) == 81
+    assert len(rm.TOOL_ROUTES) == 86
 
 
 @pytest.mark.anyio
@@ -119,7 +119,7 @@ async def test_manifest_decorator_distribution_matches_runtime_marks():
             actual = "unknown"
         assert route.decorator == actual, name
         counts[actual] = counts.get(actual, 0) + 1
-    assert counts == {"com_threaded": 59, "plain_tool": 15,
+    assert counts == {"com_threaded": 62, "plain_tool": 17,
                       "workflow_tool": 7}
 
 
@@ -155,8 +155,8 @@ def test_manifest_variants_and_statuses_are_consistent():
             assert set(variant.required_contexts) <= set(
                 rm.REQUIRED_CONTEXTS)
             statuses[variant.status] += 1
-    assert len(seen_ids) == 87
-    assert statuses == {"verified": 18, "unverified": 69, "unsupported": 0}
+    assert len(seen_ids) == 92
+    assert statuses == {"verified": 18, "unverified": 74, "unsupported": 0}
 
 
 def test_statuses_are_not_inflated():
@@ -375,14 +375,14 @@ def test_capabilities_structure_sections_and_counts():
     data = caps.capabilities_structure()
     assert REQUIRED_SECTIONS <= set(data)
     assert data["schema"] == caps.REPORT_SCHEMA
-    assert data["summary"]["tools"] == 81
-    assert data["summary"]["routes"] == 87
+    assert data["summary"]["tools"] == 86
+    assert data["summary"]["routes"] == 92
     assert data["summary"]["statuses"] == {
-        "verified": 18, "unverified": 69, "unsupported": 0}
+        "verified": 18, "unverified": 74, "unsupported": 0}
     assert data["summary"]["decorators"] == {
-        "com_threaded": 59, "plain_tool": 15, "workflow_tool": 7}
-    assert len(data["tools"]) == 81
-    assert len(data["routes"]) == 87
+        "com_threaded": 62, "plain_tool": 17, "workflow_tool": 7}
+    assert len(data["tools"]) == 86
+    assert len(data["routes"]) == 92
     assert len(data["aliases"]) == 26
     assert len(data["operations"]) == 26
     assert data["aliases"]["screenshot"] == ["save_screenshot"]
@@ -391,7 +391,7 @@ def test_capabilities_structure_sections_and_counts():
     assert data["aliases"]["run_pack_file"] == []
     assert data["aliases"]["generate_code"] == []
     assert data["mode"]["mode"] == "com"
-    assert data["declared"]["tool_count"] == 81
+    assert data["declared"]["tool_count"] == 86
     assert data["declared"]["operation_count"] == 26
 
 
@@ -449,8 +449,8 @@ def test_report_text_json_structure_are_consistent():
     assert isinstance(text, str)
     for needle in (
         "simintech-capabilities/1", "Режим исполнения:", "2.26.6.23",
-        "convert_project", "live+dirty", "tools (инструменты, 81)",
-        "routes (маршруты, 87)", "aliases (алиасы операций, 26)",
+        "convert_project", "live+dirty", "tools (инструменты, 86)",
+        "routes (маршруты, 92)", "aliases (алиасы операций, 26)",
         "operations (операции, 26)", "load_model:file_path",
         "doctor:active", "inspect_submodel:file_xprt",
     ):

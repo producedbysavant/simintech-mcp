@@ -122,14 +122,14 @@ def _required_args(tool: Any, tmp_path: Path) -> Dict[str, Any]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("backend,no_com", STRICT_MODES)
-async def test_all_81_tools_no_com_or_process_in_strict_mode(
+async def test_all_86_tools_no_com_or_process_in_strict_mode(
         monkeypatch, tmp_path, backend, no_com):
     _set_env(monkeypatch, backend, no_com)
     violations = _install_guard(monkeypatch)
     policy = execution.current_policy()
 
     tools = await all_tools()
-    assert len(tools) == 81
+    assert len(tools) == 86
     for tool in tools:
         args = _required_args(tool, tmp_path)
         plan = execution.plan_tool(tool.name, kwargs=args)
@@ -238,11 +238,11 @@ def test_server_import_and_tools_list_in_discovery_modes(discovery):
         cwd=str(root), env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     full, visible = (int(item) for item in result.stdout.strip().split())
-    assert full == 81
+    assert full == 86
     if discovery == "all":
-        assert visible == 81
+        assert visible == 86
     else:
-        assert visible < 81
+        assert visible < 86
 
 
 def test_invalid_config_does_not_start_com(monkeypatch):

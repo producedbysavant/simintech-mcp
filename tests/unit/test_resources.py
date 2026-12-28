@@ -370,7 +370,7 @@ async def test_tools_resource_lists_catalog():
 
     assert "build_model" in text
     assert "search_tools" in text
-    assert len(await surface.catalog_tools(mcp)) == 81
+    assert len(await surface.catalog_tools(mcp)) == 86
 
 
 @pytest.mark.anyio

@@ -590,10 +590,12 @@ async def test_layout_place_does_not_flush_ports_across_foreign_block(
 
 @pytest.mark.anyio
 async def test_layout_place_keeps_port_stack_over_alignment(monkeypatch):
-    """Приёмник-порт-блок выравнивание не двигает: стопка остаётся (ревью).
+    """Без читаемых счётчиков портов привязка пропускается, стопка остаётся.
 
-    Прежде выравнивание тянуло порт-блок к строке источника, стопка
-    разъезжалась — а ответ продолжал утверждать «сомкнуто вплотную».
+    Старый фейк `_ConnectingBlock` не отдаёт число портов: привязка
+    терминалов уходит в предупреждение, и прежнее смыкание стопки
+    сохраняется. С читаемыми счётчиками связанный терминал ставится на
+    порт главного блока (см. соседний тест).
     """
     class _PortIn(_ConnectingBlock):
         class_name = "Порт входа"
@@ -1031,3 +1033,96 @@ async def test_layout_place_survives_label_fit_failure(monkeypatch):
 
     assert "Расставлено блоков: 1" in text
     assert "подписи значений не поправлены" in text
+
+
+class _CountedBlock(_ConnectingBlock):
+    """Блок с читаемым числом портов - для авто-привязки терминалов."""
+
+    def __init__(self, name, block_id, class_name="", size=(64.0, 64.0),
+                 in_ports=0, out_ports=0):
+        super().__init__(name, block_id)
+        self.class_name = class_name
+        self._size = tuple(size)
+        self.in_ports = in_ports
+        self.out_ports = out_ports
+
+    def get_size(self):
+        return self._size
+
+    def get_in_port_count(self):
+        return self.in_ports
+
+    def get_port_count(self):
+        return self.in_ports + self.out_ports
+
+    def get_out_port(self, index=0):
+        from simintech_api.exceptions import PortError
+        if 0 <= index < self.out_ports:
+            return super().get_out_port(index)
+        raise PortError("нет выходного порта")
+
+    def get_in_port(self, index=0):
+        from simintech_api.exceptions import PortError
+        if 0 <= index < self.in_ports:
+            return super().get_in_port(index)
+        raise PortError("нет входного порта")
+
+
+@pytest.mark.anyio
+async def test_layout_place_aligns_connected_terminal_to_port(monkeypatch):
+    main = _CountedBlock("Main_0", 1, class_name="Субмодель",
+                         size=(64.0, 64.0), in_ports=4, out_ports=8)
+    term = _CountedBlock("In_0", 2, class_name="Порт входа",
+                         size=(72.0, 16.0), out_ports=1)
+    _install_wire_project(monkeypatch, {"Main_0": main, "In_0": term})
+    await mcp.call_tool("connect", {"src": "In_0", "dst": "Main_0",
+                                    "out_index": 0, "in_index": 2})
+
+    text = _text(await mcp.call_tool("layout_place", {}))
+
+    assert main.center is not None and term.center is not None
+    expected_x = main.center[0] - 32.0 - 16.0 - 36.0
+    expected_y = main.center[1] - 32.0 + 64.0 * 5 / 8
+    assert term.center == pytest.approx((expected_x, expected_y))
+    assert "Терминальные блоки" in text
+
+
+@pytest.mark.anyio
+async def test_layout_place_reports_terminal_conflict(monkeypatch):
+    main = _CountedBlock("Main_0", 1, class_name="Субмодель",
+                         size=(64.0, 64.0), in_ports=4, out_ports=4)
+    term = _CountedBlock("Out_0", 2, class_name="Порт выхода",
+                         size=(64.0, 16.0), in_ports=2)
+    _install_wire_project(monkeypatch, {"Main_0": main, "Out_0": term})
+    for index in range(2):
+        await mcp.call_tool("connect", {"src": "Main_0", "dst": "Out_0",
+                                        "out_index": index,
+                                        "in_index": index})
+
+    text = _text(await mcp.call_tool("layout_place", {}))
+
+    assert "ВНИМАНИЕ: терминальные блоки" in text
+    assert "Out_0" in text
+
+
+@pytest.mark.anyio
+async def test_layout_place_terminal_terminal_wire_does_not_break(monkeypatch):
+    main = _CountedBlock("Main_0", 1, class_name="Субмодель",
+                         size=(64.0, 64.0), in_ports=2, out_ports=2)
+    dest = _CountedBlock("Out_0", 2, class_name="Порт выхода",
+                         size=(72.0, 32.0), in_ports=2)
+    src = _CountedBlock("In_0", 3, class_name="Порт входа",
+                        size=(72.0, 16.0), out_ports=1)
+    _install_wire_project(monkeypatch, {
+        "Main_0": main, "Out_0": dest, "In_0": src})
+    await mcp.call_tool("connect", {"src": "Main_0", "dst": "Out_0",
+                                    "out_index": 0, "in_index": 0})
+    await mcp.call_tool("connect", {"src": "In_0", "dst": "Out_0",
+                                    "out_index": 0, "in_index": 1})
+
+    text = _text(await mcp.call_tool("layout_place", {}))
+
+    assert "не привязаны" not in text
+    expected_x = main.center[0] + 32.0 + 16.0 + 36.0
+    expected_y = main.center[1] - 16.0 - (-8.0)
+    assert dest.center == pytest.approx((expected_x, expected_y))

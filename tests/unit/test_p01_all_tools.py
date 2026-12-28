@@ -1,4 +1,4 @@
-"""P01: все 81 инструмент, варианты, discovery, ресурсы и baseline ответов."""
+"""P01: все 86 инструментов, варианты, discovery, ресурсы и baseline ответов."""
 
 from __future__ import annotations
 
@@ -53,15 +53,15 @@ EXTERNAL_SUBMODEL_XPRT = (
 #: Заморозка поверхности и отчёта на ревизии Task 7.
 BASELINE_CAPABILITIES = {
     "schema": "simintech-capabilities/1",
-    "tools": 81,
-    "routes": 87,
-    "statuses": {"verified": 18, "unverified": 69, "unsupported": 0},
-    "decorators": {"com_threaded": 59, "plain_tool": 15,
+    "tools": 86,
+    "routes": 92,
+    "statuses": {"verified": 18, "unverified": 74, "unsupported": 0},
+    "decorators": {"com_threaded": 62, "plain_tool": 17,
                    "workflow_tool": 7},
     "operations": 26,
     "aliases": 26,
     "visible_search": 19,
-    "catalog": 81,
+    "catalog": 86,
 }
 
 #: Заморозка ответов репрезентативных сценариев (подстроки или точный текст).
@@ -93,7 +93,7 @@ BASELINE_RESPONSES = {
     "resource_blocks_must": ["COM запрещён", "load_model"],
     "resource_capabilities_must": [
         "simintech-capabilities/1", "Режим исполнения: file",
-        "tools (инструменты, 81)", "routes (маршруты, 87)",
+        "tools (инструменты, 86)", "routes (маршруты, 92)",
     ],
     "resource_skills_must": ["sample-skill"],
 }
@@ -242,10 +242,10 @@ async def test_strict_discovery_and_resources_leave_zero_forbidden_calls(
     assert "schema" in resources_text["caps_structure"]
     caps_data = json.loads(resources_text["caps_json"])
     assert caps_data["schema"] == "simintech-capabilities/1"
-    assert len(caps_data["tools"]) == 81
-    assert len(caps_data["routes"]) == 87
+    assert len(caps_data["tools"]) == 86
+    assert len(caps_data["routes"]) == 92
     assert "sample-skill" in resources_text["skills"]
-    assert tools_count(await all_tools()) == 81
+    assert tools_count(await all_tools()) == 86
     assert guard.violations == []
     _expected_counters(guard, {})
 
@@ -395,7 +395,7 @@ def test_strict_report_routes_match_runtime_modes():
         policy = execution.parse_policy(env)
         data = caps.capabilities_structure(
             policy.capability_context(), mode=policy)
-        assert data["summary"]["available_now"] < 87
+        assert data["summary"]["available_now"] < 92
         for route in data["routes"].values():
             if route["backend"] == "com_live":
                 assert not route["available_now"], route["id"]

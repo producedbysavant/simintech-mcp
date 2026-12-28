@@ -56,6 +56,8 @@ FILE_LOCAL_TOOLS: FrozenSet[str] = frozenset({
 
 #: Инструменты, запускающие mmain.exe в headless-режиме (plain_tool).
 CLI_PROCESS_TOOLS: FrozenSet[str] = frozenset({
+    "c_block_build",
+    "c_block_generate",
     "convert_project",
     "run_macro_file",
     "run_project_file",
@@ -70,10 +72,13 @@ PASSIVE_TOOLS: FrozenSet[str] = frozenset({
 #: Инструменты с COM-маршрутом при любых аргументах.
 COM_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "add_block",
+    "add_block_property",
     "apply_edits",
     "audit_routing",
     "build_and_verify",
     "build_model",
+    "c_block_embed",
+    "c_block_ports",
     "check_model_layout",
     "close_pack",
     "close_project",
@@ -138,7 +143,7 @@ VARIANT_TOOLS: FrozenSet[str] = frozenset({"load_model", "inspect_submodel"})
 
 
 def all_tool_names() -> FrozenSet[str]:
-    """Перечень всех маршрутизируемых инструментов (81 имя)."""
+    """Перечень всех маршрутируемых инструментов (86 имён)."""
     return (FILE_LOCAL_TOOLS | CLI_PROCESS_TOOLS | PASSIVE_TOOLS
             | COM_ONLY_TOOLS | VARIANT_TOOLS)
 

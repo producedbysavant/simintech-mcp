@@ -21,6 +21,7 @@ MCP-сервер (FastMCP) для управления средой динами
 | `sandbox.py` | песочница результатов и ограниченное чтение |
 | `tables.py` | разбор числовых таблиц — чистый, без файловой системы |
 | `geometry.py` | чистая геометрия: габариты блоков, сегменты линий, предсказание маршрута |
+| `port_layout.py` | чистая геометрия и планирование координат терминальных блоков |
 | `rules.py` | правило владельца, общее для инструментов: не больше трёх линий в узле |
 | `catalog.py` | каталог блоков и проверка имён параметров до вызова COM |
 | `skills.py` | скиллы из репозитория `simintech-skill` |
@@ -109,8 +110,8 @@ pip install -e ".[test]"
 
 Зависимость `simintech-api` берётся из
 [`simintech-code`](https://github.com/producedbysavant/simintech-code) по
-ревизии: сейчас это вершина ветки `feat/headless-cli-p0`
-(`@9c8bb804580b064e8f0c42d1fdb8cdc441745106`): единый headless-исполнитель
+ревизии: сейчас это squash-коммит `main` после PR #115
+(`@43672ec91caaca15bee44bcaca22141d7f56614a`): единый headless-исполнитель
 `simintech_api.headless` (аренда профиля, Job/группа процессов, изолированная
 рабочая копия, журнал и независимая проверка результата), необязательная
 группа `com` с `comtypes` и адаптеры CLI/SDB. Ревизия отправлена в origin и
@@ -174,6 +175,7 @@ claude mcp add simintech -- simintech-mcp
 | Пакет проектов | `create_pack`, `open_pack`, `close_pack`, `list_pack_projects`, `select_pack_project`, `pack_run`, `pack_step`, `pack_stop` |
 | Настройки проекта | `get_project_config`, `set_project_config` |
 | Блоки и связи | `add_block`, `remove_block`, `rename_block`, `rename_blocks`, `connect`, `connect_branch`, `connect_ports`, `disconnect_wire`, `list_blocks`, `list_wires`, `apply_edits` |
+| Си-блоки | `add_block_property`, `c_block_ports`, `c_block_embed`, `c_block_build`, `c_block_generate` |
 | CLI без COM | `convert_project`, `run_macro_file`, `run_project_file` |
 | Параметры | `get_block_params`, `set_block_param`, `insert_signals`, `remove_signals`, `set_block_size`, `fit_port_blocks`, `fit_value_labels` |
 | Расчёт | `run`, `step`, `stop`, `get_time` |
@@ -183,15 +185,15 @@ claude mcp add simintech -- simintech-mcp
 | Model IR | `load_model`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `inspect_submodel` |
 | SystemSpec | `build_and_verify` |
 | Языковой слой | `get_page_script`, `set_page_script`, `get_block_script`, `set_block_script`, `run_page_script`, `inject_submodel_script` |
-| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack`, `convert_project`, `run_macro_file`, `run_project_file` |
+| Без COM (в т.ч. Linux) | `inspect_project_file`, `project_network_role`, `read_output_file`, `summarize_output_file`, `get_model_manifest`, `query_model`, `record_experiment`, `forget_experiment`, `help_text`, `search_language_functions`, `get_language_function`, `create_pack`, `c_block_build`, `c_block_generate`, `convert_project`, `run_macro_file`, `run_project_file` |
 | Layout | `layout_place`, `fit_view`, `audit_routing`, `check_model_layout`, `set_block_center` |
 | Снимок схемы | `save_screenshot` (кадр подгоняется сам; `fit=False` — текущий вид) |
 | Справка | `help_text`, `search_language_functions`, `get_language_function` |
 | Композиты | `doctor`, `build_model`, `build_and_verify`, `inspect_model`, `simulate`, `format_model` |
 
-Всего инструментов: 81. Видимое ядро в `tools/list`; полный каталог в
+Всего инструментов: 86. Видимое ядро в `tools/list`; полный каталог в
 `simintech://tools` и через `search_tools`; `SIMINTECH_MCP_DISCOVERY=all`
-возвращает все 81.
+возвращает все 86.
 
 `record_experiment` прикрепляет запись `experiment-record/1` к снимку по
 полным `structure_hash` и `content_hash`. Ledger живёт в памяти сервера,
@@ -242,10 +244,23 @@ claude mcp add simintech -- simintech-mcp
 
 `build_model(spec=...)` принимает Pydantic `ModelSpec`: блоки и субмодели
 импортируются текстом, верхнеуровневые провода создаются `connect` по
-фактическим портам, затем выполняется раскладка. Провода внутри субмоделей
-остаются текстовыми, их геометрию проверяйте снимком. Живой замер
-2026-10-18: провода, импортированные текстом на сложной модели, дают веер
-диагоналей; порт-ориентированный `connect` даёт чистые маршруты. Подробности:
+фактическим портам, затем выполняется раскладка. Координаты терминальных
+блоков (порт-блоки, «В память»/«Из памяти», списки сигналов, ВМ-СИТ) можно
+не задавать в авто-режиме (заданы `points` у блоков уровня или
+`layout=False`): порт `k` из `N` главного блока высотой `H` с центром
+`cy_main` имеет `Y_main = (cy_main - H/2) + H*(2k+1)/(2N)`, центр терминала
+`cy_term = Y_main - port_offset(h_term, j, M)`, где `port_offset` - смещение
+подключённого порта терминала от его центра (у однопортового 0); X - от
+краёв блоков с зазором 16 px (`TERMINAL_GAP`), слева для источников и
+справа для приёмников. Терминал без `points` в авто-режиме должен иметь
+провод к не-терминальному блоку; при полной раскладке без явных `points`
+висячий терминал остаётся, его ставит `layout_place`. Явные `points`
+сохраняет `build_model`; `layout_place` привязывает все связанные терминалы.
+Вложенные `subsystem` обходятся, если на их уровне заданы `points` (или
+`layout=False`). Провода внутри субмоделей остаются текстовыми, их
+геометрию проверяйте снимком. Живой замер 2026-10-18: провода,
+импортированные текстом на сложной модели, дают веер диагоналей;
+порт-ориентированный `connect` даёт чистые маршруты. Подробности:
 `simintech://guides/wire-geometry`.
 
 `build_and_verify(spec=SystemSpec)` идёт дальше: компилирует спецификацию до

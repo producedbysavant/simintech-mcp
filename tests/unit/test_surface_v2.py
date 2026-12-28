@@ -31,7 +31,7 @@ async def test_project_lifecycle_tools_are_visible_without_search():
 @pytest.mark.anyio
 async def test_catalog_still_has_all_tools():
     tools = await surface.catalog_tools(mcp)
-    assert len(tools) == 81
+    assert len(tools) == 86
 
 
 @pytest.mark.anyio
@@ -44,10 +44,10 @@ async def test_short_descriptions_are_small():
             tool.name, len(short))
     total = sum(len(surface.short_description(
         tool.name, tool.description or "", tool)) for tool in tools)
-    # 8800 вместо 8000: переименование, CLI и пакетные правки добавили
-    # короткие описания. Бюджет остаётся проверкой контекста, а не точным
-    # числом.
-    assert total < 8800, total
+    # 9500 вместо 8000: переименование, CLI, пакетные правки и Си-блоки
+    # добавили короткие описания. Бюджет остаётся проверкой контекста, а не
+    # точным числом.
+    assert total < 9500, total
 
 
 @pytest.mark.anyio

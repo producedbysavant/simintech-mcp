@@ -220,7 +220,7 @@ async def test_route_inventory_matches_registered_tools():
 
     registered = {tool.name for tool in await surface.catalog_tools(mcp)}
     assert execution.all_tool_names() == registered
-    assert len(registered) == 81
+    assert len(registered) == 86
 
 
 def test_planner_variants():

@@ -1,4 +1,4 @@
-"""Реестр маршрутов всех 81 инструмента MCP и честных статусов возможностей.
+"""Реестр маршрутов всех 86 инструментов MCP и честных статусов возможностей.
 
 Модуль связывает зарегистрированный инструмент с реальным обработчиком,
 канонической операцией, эффектом и вариантами аргументов, меняющими
@@ -162,7 +162,7 @@ LEGACY_OPERATION_TOOLS: Dict[str, Tuple[str, ...]] = {
 }
 
 
-# ─── Явный реестр всех 81 инструмента ─────────────────────────────
+# ─── Явный реестр всех 86 инструментов ─────────────────────────────
 
 TOOL_ROUTES: Dict[str, ToolRoute] = {
     "add_block": ToolRoute(
@@ -186,6 +186,39 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
                 ),
                 limitations=(
                     "требует живой COM-сессии SimInTech и остановленного проекта",
+                    "живой Windows-протокол P12 не выполнялся: unverified",
+                ),
+                required_contexts=(
+                    "live",
+                    "desktop",
+                    "state",
+                ),
+            ),
+        ),
+    ),
+    "add_block_property": ToolRoute(
+        name="add_block_property",
+        decorator="com_threaded",
+        handler="simintech_mcp.tools.c_blocks.add_block_property",
+        operation="add_block_property",
+        effect="mutate",
+        read_only=False,
+        destructive=False,
+        mutates_project=True,
+        variants=(
+            RouteVariant(
+                id="add_block_property:live",
+                condition="всегда: живой проект в COM",
+                backend="com_live",
+                status="unverified",
+                evidence=(
+                    "unit: tests/unit/test_c_blocks_tools.py; живая "
+                    "Windows-проба P12 не выполнялась"
+                ),
+                limitations=(
+                    "добавляет переменную языкового слоя, а не параметр блока",
+                    "переменная не сохраняется после save/reopen",
+                    "требует живой COM-сессии SimInTech",
                     "живой Windows-протокол P12 не выполнялся: unverified",
                 ),
                 required_contexts=(
@@ -313,6 +346,125 @@ TOOL_ROUTES: Dict[str, ToolRoute] = {
                 ),
                 limitations=(
                     "требует живой COM-сессии SimInTech и остановленного проекта",
+                    "живой Windows-протокол P12 не выполнялся: unverified",
+                ),
+                required_contexts=(
+                    "live",
+                    "desktop",
+                    "state",
+                ),
+            ),
+        ),
+    ),
+    "c_block_build": ToolRoute(
+        name="c_block_build",
+        decorator="plain_tool",
+        handler="simintech_mcp.tools.c_blocks.c_block_build",
+        operation="c_block_build",
+        effect="cli",
+        read_only=False,
+        destructive=False,
+        mutates_project=False,
+        variants=(
+            RouteVariant(
+                id="c_block_build:cli",
+                condition="всегда: сборка DLL разрешённым gcc без COM",
+                backend="cli_headless",
+                status="unverified",
+                evidence=(
+                    "unit: tests/unit/test_c_blocks_tools.py; живая "
+                    "Windows-проба P03/P05 не выполнялась"
+                ),
+                limitations=(
+                    "запускает компилятор gcc с allow_unsafe=True",
+                    "живой Windows-протокол P03/P05 не выполнялся: unverified",
+                ),
+                required_contexts=(),
+            ),
+        ),
+    ),
+    "c_block_embed": ToolRoute(
+        name="c_block_embed",
+        decorator="com_threaded",
+        handler="simintech_mcp.tools.c_blocks.c_block_embed",
+        operation="c_block_embed",
+        effect="mutate",
+        read_only=False,
+        destructive=False,
+        mutates_project=True,
+        variants=(
+            RouteVariant(
+                id="c_block_embed:live",
+                condition="всегда: живой проект в COM",
+                backend="com_live",
+                status="unverified",
+                evidence=(
+                    "unit: tests/unit/test_c_blocks_tools.py; живая "
+                    "Windows-проба P12 не выполнялась"
+                ),
+                limitations=(
+                    "DLL исполняется в процессе mmain.exe",
+                    "требует allow_unsafe=True",
+                    "требует живой COM-сессии SimInTech",
+                    "живой Windows-протокол P12 не выполнялся: unverified",
+                ),
+                required_contexts=(
+                    "live",
+                    "desktop",
+                    "state",
+                ),
+            ),
+        ),
+    ),
+    "c_block_generate": ToolRoute(
+        name="c_block_generate",
+        decorator="plain_tool",
+        handler="simintech_mcp.tools.c_blocks.c_block_generate",
+        operation="c_block_generate",
+        effect="cli",
+        read_only=False,
+        destructive=False,
+        mutates_project=False,
+        variants=(
+            RouteVariant(
+                id="c_block_generate:cli",
+                condition="всегда: mmain //cgloadconfig и /gencode на копии проекта",
+                backend="cli_headless",
+                status="unverified",
+                evidence=(
+                    "unit: tests/unit/test_c_blocks_tools.py; живая "
+                    "Windows-проба P03/P05 не выполнялась"
+                ),
+                limitations=(
+                    "запускает mmain.exe и скрипты проекта с allow_unsafe=True",
+                    "живой Windows-протокол P03/P05 не выполнялся: unverified",
+                ),
+                required_contexts=(),
+            ),
+        ),
+    ),
+    "c_block_ports": ToolRoute(
+        name="c_block_ports",
+        decorator="com_threaded",
+        handler="simintech_mcp.tools.c_blocks.c_block_ports",
+        operation="c_block_ports",
+        effect="mutate",
+        read_only=False,
+        destructive=False,
+        mutates_project=True,
+        variants=(
+            RouteVariant(
+                id="c_block_ports:live",
+                condition="всегда: живой проект в COM",
+                backend="com_live",
+                status="unverified",
+                evidence=(
+                    "unit: tests/unit/test_c_blocks_tools.py; живая "
+                    "Windows-проба P12 не выполнялась"
+                ),
+                limitations=(
+                    "создаёт порты блока Внешняя DLL через SetPortCount",
+                    "требует живой COM-сессии SimInTech",
                     "живой Windows-протокол P12 не выполнялся: unverified",
                 ),
                 required_contexts=(

@@ -17,7 +17,7 @@ from pydantic import (
 
 
 _ENDPOINT_RE = re.compile(
-    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*):(?P<kind>out|in):(?P<index>\d+)$")
+    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*):(?P<kind>out|in):(?P<index>\d+)\Z")
 #: Ключ свойства: буква, цифра или подчёркивание в начале; дальше точки.
 #: Цифра в начале допустима: в каталоге есть `2Str_EVC` и `3Dvis`.
 _PROP_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.]*$")
@@ -36,7 +36,13 @@ class WireSpec(BaseModel):
 
 
 class BlockSpec(BaseModel):
-    """Блок или субмодель."""
+    """Блок или субмодель.
+
+    `points` - координаты блока (первая точка - центр). У терминальных
+    классов (порт-блоки, память, списки сигналов, ВМ-СИТ) поле можно не
+    задавать: `build_model` рассчитает координаты по фактическим портам
+    главного блока и проводам, если терминал подключён к нему.
+    """
 
     name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     type: str = Field(min_length=1)
@@ -44,6 +50,18 @@ class BlockSpec(BaseModel):
     points: list[tuple[float, float]] | None = None
     portnames: str | list[str] | None = None
     subsystem: Optional["ModelSpec"] = None
+
+    @field_validator("points")
+    @classmethod
+    def _points_non_empty(
+            cls, value: list[tuple[float, float]] | None
+    ) -> list[tuple[float, float]] | None:
+        if value is not None and not value:
+            raise ValueError(
+                "points: пустой список не задаёт координаты; уберите поле "
+                "(координаты рассчитает сервер или раскладка) или передайте "
+                "точки")
+        return value
 
 
 class ModelSpec(BaseModel):
@@ -90,17 +108,27 @@ class ModelSpec(BaseModel):
         return self
 
 
+def parse_endpoint(value: str, expected_kind: str) -> tuple[str, int]:
+    """Разобрать конец провода `имя:out:N` / `имя:in:N` в `(имя, индекс)`.
+
+    Общий разбор для валидации `ModelSpec`, `build_model` и планировщика
+    терминалов: три копии регулярного выражения разошлись бы при правке
+    адресации. Имя возвращается как записано; регистр приводит вызывающий.
+    """
+    match = _ENDPOINT_RE.match(value or "")
+    if match is None or match.group("kind") != expected_kind:
+        raise ValueError(
+            f"конец провода {value!r}: ожидается имя:{expected_kind}:N")
+    return match.group("name"), int(match.group("index"))
+
+
 def _validate_endpoint(value: str, names: Dict[str, str], side: str,
                        expected_kind: str) -> str:
-    match = _ENDPOINT_RE.match(value)
-    if match is None:
+    try:
+        name, _index = parse_endpoint(value, expected_kind)
+    except ValueError as exc:
         raise ValueError(
-            f"{side}={value!r}: ожидается имя:{expected_kind}:индекс")
-    if match.group("kind") != expected_kind:
-        raise ValueError(
-            f"{side}={value!r}: для {side} нужен порт {expected_kind}, "
-            f"а указан {match.group('kind')}")
-    name = match.group("name")
+            f"{side}={value!r}: ожидается имя:{expected_kind}:индекс") from exc
     if name.lower() not in names:
         raise ValueError(
             f"{side}={value!r}: блока {name!r} нет на этом уровне")
